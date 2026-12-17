@@ -40,8 +40,7 @@ class _Mailbox {
       for (final listener in listeners.toList()) {
         try {
           listener.write('data: ${jsonEncode(event)}\n\n');
-          await listener.flush();
-        } on IOException {
+        } catch (_) {
           listeners.remove(listener);
         }
       }
@@ -66,7 +65,6 @@ class _Mailbox {
         },
       );
       response.write('data: {"event":"open"}\n\n');
-      await response.flush();
       if (request.uri.queryParameters['since'] == 'live') {
         await send({
           'type': 'push_snapshot',
@@ -130,15 +128,28 @@ void main() {
 
   test('matches replies, sends one atomic sync and triggers remote organize', () async {
     expect((await relay.ping()).version, '1.4.0');
-    expect(box.requests.first['version'], '1.7.0');
+    expect(box.requests.first['version'], '1.7.2');
     final snapshot = await relay.syncAll(
       createItems: const [
         AgendaItem(id: 1, date: '2026-12-18', title: '实验报告', clientId: 'ib-a', minutesOfDay: 1080),
       ],
+      updateItems: const [
+        NoticeUpdatePatch(
+          id: 'n1',
+          title: '实验报告修改',
+          deadline: '2026-12-19 20:00',
+          category: '作业',
+          note: '带 U 盘',
+          status: 'todo',
+        ),
+      ],
+      deleteIds: const ['n-del'],
       statusChanges: const [(id: 'n0', status: 'done')],
     );
     expect(box.requests, hasLength(2));
     expect(box.requests.last['createItems'][0]['time'], '18:00');
+    expect(box.requests.last['updateItems'][0]['deadline'], '2026-12-19 20:00');
+    expect(box.requests.last['deleteIds'], ['n-del']);
     expect(box.requests.last['statusChanges'], [
       {'id': 'n0', 'status': 'done'},
     ]);

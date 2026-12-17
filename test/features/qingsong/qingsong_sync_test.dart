@@ -57,7 +57,46 @@ class _Notifications extends NoopNotificationService {
 class _FakeQingsongApi implements QingsongApi {
   final List<QingsongNotice> remoteNotices = [];
   final List<({String id, bool done})> statusCalls = [];
+  final List<String> updatedIds = [];
+  final List<String> deletedIds = [];
   int _seq = 0;
+
+  @override
+  Future<QingsongNotice?> updateNotice(
+    String remoteId, {
+    String? title,
+    String? deadline,
+    bool clearDeadline = false,
+    String? category,
+    String? note,
+    String? status,
+    int? updatedAt,
+  }) async {
+    updatedIds.add(remoteId);
+    final idx = remoteNotices.indexWhere((n) => n.id == remoteId);
+    if (idx < 0) throw const QingsongException('not found', statusCode: 404);
+    final old = remoteNotices[idx];
+    final detail = note ?? old.detail;
+    final summary = note == null ? old.summary : (note.length > 40 ? note.substring(0, 40) : note);
+    final next = old.copyWith(
+      title: title ?? old.title,
+      deadline: clearDeadline ? null : (deadline ?? old.deadline),
+      clearDeadline: clearDeadline,
+      category: category ?? old.category,
+      summary: summary,
+      detail: detail,
+      status: status ?? old.status,
+      updatedAt: updatedAt ?? old.updatedAt,
+    );
+    remoteNotices[idx] = next;
+    return next;
+  }
+
+  @override
+  Future<void> deleteNotice(String remoteId) async {
+    deletedIds.add(remoteId);
+    remoteNotices.removeWhere((n) => n.id == remoteId);
+  }
 
   @override
   Future<QingsongPing> ping() async => const QingsongPing(version: '1.1.1', protocol: 1);
@@ -229,6 +268,26 @@ void main() {
       final r3 = await service.sync();
       expect(r3.updated, 1);
       expect((await repo.getById(localId))!.isDone, isTrue);
+
+      // Phone edits title, deadline time, category, and >40-char note -> pushes cleanly to PC.
+      final longNote = '这是一段超过四十个字符的详细备注内容，用来验证手机修改后电脑保存完整详情且校验不报错。';
+      await repo.updateContent(
+        localId,
+        title: '去图书馆还书（改到晚七点半）',
+        date: '2026-11-28',
+        minutesOfDay: 19 * 60 + 30,
+        note: longNote,
+        category: '作业',
+      );
+      final r4 = await service.sync();
+      expect(r4.warnings, isEmpty);
+      final syncedRemote = api.remoteNotices.singleWhere((n) => n.id == syncedLocal.remoteId);
+      expect(syncedRemote.title, '去图书馆还书（改到晚七点半）');
+      expect(syncedRemote.deadline, '2026-11-28 19:30');
+      expect(syncedRemote.category, '作业');
+      expect(syncedRemote.detail, longNote);
+      expect(syncedRemote.summary, longNote.substring(0, 40));
+      expect((await repo.getById(localId))!.dirty, isFalse);
     });
   });
 

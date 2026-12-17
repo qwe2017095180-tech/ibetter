@@ -10,7 +10,53 @@ import '../../../domain/date_key.dart' as dk;
 import '../../../domain/models/agenda_item.dart';
 import '../../qingsong/qingsong_providers.dart';
 
-const _agendaCategories = ['日程', '作业', '活动', '比赛', '志愿', '兼职', '其他'];
+import '../../../domain/models/qingsong_notice.dart';
+import '../../../domain/services/agenda_sync_rules.dart';
+
+QingsongNotice agendaNotice(AgendaItem item,List<QingsongNotice> cache){
+  final match=cache.where((n)=>n.id==item.remoteId).firstOrNull;
+  return match??QingsongNotice(id:item.remoteId??'local:${item.id}',title:item.title,summary:item.note,
+    category:item.category,deadline:item.deadline,status:item.isDone?'done':'todo',externalId:item.clientId);
+}
+
+Future<bool> showEditAgendaSheet(BuildContext context,AgendaItem item,WidgetRef ref)async{
+ final cache=await ref.read(qingsongNoticesProvider.future);
+ if(!context.mounted)return false;
+ return showEditNoticeSheet(context,agendaNotice(item,cache));
+}
+
+Future<bool> showEditNoticeSheet(BuildContext context,QingsongNotice notice)async{
+ final parsed=parseDeadline(notice.deadline);
+ return await showModalBottomSheet<bool>(context:context,isScrollControlled:true,
+   backgroundColor:Colors.transparent,builder:(_)=>_AddAgendaSheet(
+   initialDate:parsed==null?dk.today():DateTime.parse(parsed.date),notice:notice))??false;
+}
+
+Future<void> _push(WidgetRef ref,ScaffoldMessengerState messenger)async{
+ final config = ref.read(qingsongConfigProvider).asData?.value;
+ if (config == null || !config.isConfigured) return;
+ final outcome=await ref.read(qingsongSyncProvider.notifier).sync(silent:true);
+ final hasWarnings = outcome.result?.warnings.isNotEmpty ?? false;
+ if(messenger.mounted && (!outcome.ok || hasWarnings)){
+   messenger.showSnackBar(SnackBar(content:Text('已保存在手机，${outcome.message}')));
+ }
+}
+
+Future<void> confirmAgendaRemoval(BuildContext context,WidgetRef ref,QingsongNotice notice)async{
+ final local=notice.isLocalOnly;
+ final choice=await showDialog<bool>(context:context,builder:(ctx)=>AlertDialog(
+   title:Text(local?'删除本地日程':'隐藏或删除日程'),
+   content:Text(local?'确定删除「${notice.title}」吗？':'仅隐藏会保留电脑上的「${notice.title}」。选择同步删除后，电脑上的原卡片也会在连接时删除。'),
+   actions:[
+     TextButton(onPressed:()=>Navigator.pop(ctx),child:const Text('取消')),
+     if(!local) TextButton(onPressed:()=>Navigator.pop(ctx,true),child:const Text('同步删除')),
+     FilledButton(onPressed:()=>Navigator.pop(ctx,false),child:Text(local?'删除':'仅在手机隐藏')),
+   ],
+ ));
+ if(choice==null || !context.mounted)return;
+ await ref.read(qingsongNoticesProvider.notifier).remove(notice,deleteRemote:choice);
+ if(choice && context.mounted)unawaited(_push(ref,ScaffoldMessenger.of(context)));
+}
 
 /// 底部弹层：添加今日日程（或指定日期的日程）。
 Future<bool> showAddAgendaSheet(
@@ -27,7 +73,8 @@ Future<bool> showAddAgendaSheet(
 }
 
 class _AddAgendaSheet extends ConsumerStatefulWidget {
-  const _AddAgendaSheet({required this.initialDate});
+  const _AddAgendaSheet({required this.initialDate,this.notice});
+  final QingsongNotice? notice;
 
   final DateTime initialDate;
 
@@ -43,6 +90,8 @@ class _AddAgendaSheetState extends ConsumerState<_AddAgendaSheet> {
   String _category = defaultAgendaCategory;
   bool _syncToRemote = false;
   bool _syncInitialized = false;
+  bool _noDeadline=false;
+  bool get _editing=>widget.notice!=null;
   bool _saving = false;
   String? _titleError;
 
@@ -50,6 +99,14 @@ class _AddAgendaSheetState extends ConsumerState<_AddAgendaSheet> {
   void initState() {
     super.initState();
     _date = widget.initialDate;
+    final notice=widget.notice;
+    if(notice!=null){
+      _titleController.text=notice.title;
+      _noteController.text=notice.detail.isNotEmpty ? notice.detail : notice.summary;
+      _category=normalizeNoticeCategory(notice.category);
+      _minutesOfDay=parseDeadline(notice.deadline)?.minutes;
+      _noDeadline=notice.deadline==null;
+    }
   }
 
   @override
@@ -64,11 +121,11 @@ class _AddAgendaSheetState extends ConsumerState<_AddAgendaSheet> {
     final picked = await showDatePicker(
       context: context,
       initialDate: _date,
-      firstDate: DateTime(today.year - 1),
-      lastDate: DateTime(today.year + 3),
+      firstDate: DateTime(_date.year<today.year?_date.year-1:today.year-1),
+      lastDate: DateTime(_date.year>today.year?_date.year+3:today.year+3),
     );
     if (picked != null && mounted) {
-      setState(() => _date = dk.dateOnly(picked));
+      setState(() { _noDeadline=false; _date = dk.dateOnly(picked); });
     }
   }
 
@@ -94,19 +151,15 @@ class _AddAgendaSheetState extends ConsumerState<_AddAgendaSheet> {
       _titleError = null;
     });
     try {
-      await ref.read(agendaRepositoryProvider).create(
-            AgendaDraft(
-              date: dk.dateKey(_date),
-              minutesOfDay: _minutesOfDay,
-              title: title,
-              note: _noteController.text.trim(),
-              category: _category,
-              syncToRemote: _syncToRemote,
-            ),
-          );
-      final config = ref.read(qingsongConfigProvider).asData?.value;
-      if (_syncToRemote && config != null && config.isConfigured) {
-        unawaited(ref.read(qingsongSyncProvider.notifier).sync(silent: true));
+      final draft=AgendaDraft(date:dk.dateKey(_date),minutesOfDay:_minutesOfDay,title:title,
+        note:_noteController.text.trim(),category:_category,syncToRemote:_syncToRemote);
+      final notice=widget.notice;
+      if(notice!=null){
+        await ref.read(qingsongNoticesProvider.notifier).edit(notice,draft,clearDeadline:_noDeadline);
+        if(mounted && !notice.isLocalOnly)unawaited(_push(ref,ScaffoldMessenger.of(context)));
+      }else{
+        await ref.read(agendaRepositoryProvider).create(draft);
+        if(mounted && _syncToRemote)unawaited(ref.read(qingsongSyncProvider.notifier).sync(silent:true));
       }
       if (mounted) Navigator.of(context).pop(true);
     } finally {
@@ -159,9 +212,9 @@ class _AddAgendaSheetState extends ConsumerState<_AddAgendaSheet> {
             const SizedBox(height: 12),
             Row(
               children: [
-                const Expanded(
+                Expanded(
                   child: Text(
-                    '添加今日日程',
+                    _editing?'编辑日程':'添加日程',
                     style: TextStyle(
                       fontSize: 19,
                       fontWeight: FontWeight.w600,
@@ -185,8 +238,8 @@ class _AddAgendaSheetState extends ConsumerState<_AddAgendaSheet> {
                   TextField(
                     key: const ValueKey('agenda_title_input'),
                     controller: _titleController,
-                    autofocus: true,
-                    maxLength: agendaTitleMaxLength,
+                    autofocus: !_editing,
+                    maxLength: _editing?null:agendaTitleMaxLength,
                     textInputAction: TextInputAction.next,
                     onChanged: (_) {
                       if (_titleError != null) setState(() => _titleError = null);
@@ -231,34 +284,18 @@ class _AddAgendaSheetState extends ConsumerState<_AddAgendaSheet> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Row(
-                    children: [
-                      const Icon(Icons.calendar_today_outlined, size: 18, color: AppColors.textSecondary),
-                      const SizedBox(width: 8),
-                      const Text('日期', style: TextStyle(fontSize: 15, color: AppColors.textPrimary)),
-                      const Spacer(),
-                      _QuickChip(
-                        label: '今天',
-                        selected: dk.isSameDay(_date, today),
-                        onTap: () => setState(() => _date = today),
-                      ),
-                      const SizedBox(width: 6),
-                      _QuickChip(
-                        label: '明天',
-                        selected: dk.isSameDay(_date, tomorrow),
-                        onTap: () => setState(() => _date = tomorrow),
-                      ),
-                      const SizedBox(width: 6),
-                      _QuickChip(
-                        key: const ValueKey('agenda_pick_date'),
-                        label: _dateLabel(today),
-                        selected: !dk.isSameDay(_date, today) && !dk.isSameDay(_date, tomorrow),
-                        onTap: _pickDate,
-                      ),
-                    ],
-                  ),
+                  Wrap(spacing:6,runSpacing:6,crossAxisAlignment:WrapCrossAlignment.center,children:[
+                    const Text('日期'),
+                    if(widget.notice?.isLocalOnly==false)
+                      _QuickChip(label:'无截止',selected:_noDeadline,onTap:()=>setState((){_noDeadline=true;_minutesOfDay=null;})),
+                    for(final day in [today,tomorrow])
+                      _QuickChip(label:day==today?'今天':'明天',selected:!_noDeadline&&dk.isSameDay(_date,day),
+                        onTap:()=>setState((){_date=day;_noDeadline=false;})),
+                    _QuickChip(key:const ValueKey('agenda_pick_date'),label:_noDeadline?'选择日期':_dateLabel(today),
+                      selected:!_noDeadline&&!dk.isSameDay(_date,today)&&!dk.isSameDay(_date,tomorrow),onTap:_pickDate),
+                  ]),
                   const Divider(height: 20, thickness: 1, color: AppColors.divider),
-                  Row(
+                  if(!_noDeadline)Row(
                     children: [
                       const Icon(Icons.schedule_outlined, size: 18, color: AppColors.textSecondary),
                       const SizedBox(width: 8),
@@ -287,7 +324,7 @@ class _AddAgendaSheetState extends ConsumerState<_AddAgendaSheet> {
                     spacing: 8,
                     runSpacing: 8,
                     children: [
-                      for (final c in _agendaCategories)
+                      for (final c in kQingsongCategories)
                         _QuickChip(
                           label: c,
                           selected: _category == c,
@@ -299,7 +336,7 @@ class _AddAgendaSheetState extends ConsumerState<_AddAgendaSheet> {
               ),
             ),
             const SizedBox(height: 10),
-            SectionCard(
+            if(!_editing)SectionCard(
               margin: EdgeInsets.zero,
               padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
               child: Row(
@@ -337,7 +374,7 @@ class _AddAgendaSheetState extends ConsumerState<_AddAgendaSheet> {
             const SizedBox(height: 16),
             DoneButton(
               key: const ValueKey('agenda_submit_button'),
-              label: _saving ? '保存中…' : '添加日程',
+              label: _saving ? '保存中…' : _editing?'保存修改':'添加日程',
               onPressed: _saving ? null : _submit,
             ),
           ],

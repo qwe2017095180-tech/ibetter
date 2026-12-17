@@ -5,6 +5,8 @@ import '../../data/repositories/repositories.dart';
 import '../../domain/models/qingsong_notice.dart';
 import '../../domain/services/agenda_sync_rules.dart';
 import 'qingsong_client.dart';
+import 'qingsong_adaptive_client.dart';
+import 'qingsong_config.dart';
 import 'qingsong_notice_cache.dart';
 import 'qingsong_relay_client.dart';
 
@@ -42,7 +44,7 @@ class SyncResult {
   String get summary {
     final parts = <String>[
       if (uploaded > 0) '上传 $uploaded 条',
-      if (statusPushed > 0) '同步状态 $statusPushed 条',
+      if (statusPushed > 0) '同步修改 $statusPushed 条',
       if (inserted > 0) '新增 $inserted 条',
       if (updated > 0) '更新 $updated 条',
       if (removed > 0) '移除 $removed 条',
@@ -52,124 +54,97 @@ class SyncResult {
 }
 
 class QingsongSyncService {
-  const QingsongSyncService({required this.api, required this.repository, this.noticeCacheStore});
+  const QingsongSyncService({required this.api, required this.repository, this.noticeCacheStore,
+     this.readConfig,this.acknowledge,this.cachedNotices=const []});
 
   final QingsongApi api;
   final AgendaRepository repository;
   final QingsongNoticeCacheStore? noticeCacheStore;
+  final QingsongConfig Function()? readConfig;
+  final Future<void> Function(List<QingsongNotice>,List<String>)? acknowledge;
+  final List<QingsongNotice> cachedNotices;
+
+  QingsongConfig get _config=>readConfig?.call()??const QingsongConfig();
 
   Future<SyncResult> sync({int lastSnapshotAt = 0}) async {
-    final client = api;
-    if (client is QingsongRelayExtensions) {
-      final uploads = await repository.pendingUploads();
-      final changes = await repository.pendingStatusChanges();
-      final snapshot = await client.syncAll(
-        createItems: uploads,
-        statusChanges: [
-          for (final item in changes) (id: item.remoteId!, status: item.isDone ? 'done' : 'todo'),
-        ],
-      );
-      if (snapshot.fromOfflineMailbox && snapshot.serverTime < lastSnapshotAt) {
-        throw const QingsongException('电脑离线，信箱快照早于本机日程，已保留本机数据');
-      }
-      final warnings = [...snapshot.warnings];
-      var uploaded = 0;
-      var pushed = 0;
-      if (!snapshot.fromOfflineMailbox) {
-        for (final item in uploads) {
-          final id = snapshot.createdMap[item.clientId];
-          if (id == null) {
-            warnings.add('「${item.title}」没能同步到电脑');
-            continue;
-          }
-          await repository.markUploaded(item.id, id);
-          uploaded++;
-          // A new item's remote id is only available after sync_response.
-          if (item.isDone) {
-            try {
-              await client.setStatus(id, done: true);
-              await repository.markStatusPushed(item.id, pushedDone: true);
-            } on QingsongException {
-              warnings.add('「${item.title}」完成状态待重试');
-            }
-          }
-        }
-        for (final item in changes) {
-          if (snapshot.warnings.isNotEmpty &&
-              !snapshot.notices.any((n) => n.id == item.remoteId && n.isDone == item.isDone)) {
-            continue;
-          }
-          await repository.markStatusPushed(item.id, pushedDone: item.isDone);
-          pushed++;
-        }
-      }
-      final completed = {
-        for (final item in uploads)
-          if (item.isDone) snapshot.createdMap[item.clientId],
-      };
-      return merge(
-        snapshot,
-        uploaded: uploaded,
-        pushed: pushed,
-        warnings: warnings,
-        completed: completed,
-      );
+    final client=api;
+    final uploads=await repository.pendingUploads();
+    final dirty=await repository.pendingDirtyItems();
+    final config=_config;
+    final deletes=config.pendingDeleteIds;
+    final pending={for(final n in config.pendingNoticeEdits)n.id:n};
+    final cached={for(final n in cachedNotices)n.id:n};
+    final changes=<StatusChange>[];
+    final patches=<String,NoticeUpdatePatch>{};
+    for(final n in pending.values){
+      patches[n.id]=NoticeUpdatePatch(id:n.id,title:n.title,deadline:n.deadline,clearDeadline:n.deadline==null,
+        category:n.category,note:n.detail.isNotEmpty ? n.detail : n.summary,status:n.status,updatedAt:n.updatedAt);
     }
-
-    final warnings = <String>[];
-
-    // 1. 上行新建
-    var uploaded = 0;
-    final uploads = await repository.pendingUploads();
-    if (uploads.isNotEmpty) {
-      final ids = await api.createItems(uploads);
-      for (final item in uploads) {
-        final remoteId = ids[item.clientId];
-        if (remoteId == null) {
-          warnings.add('「${item.title}」没能同步到电脑');
-          continue;
-        }
-        await repository.markUploaded(item.id, remoteId);
+    for(final item in dirty){
+      final id=item.remoteId!;
+      if(deletes.contains(id))continue;
+      final status=item.isDone?'done':'todo';
+      final edit=pending[id];
+      if(edit!=null){
+        // The queued notice preserves an explicit null deadline and the original new/skip status.
+        if(edit.isDone!=item.isDone) changes.add((id:id,status:status));
+        continue;
+      }
+      final previous=cached[id]==null?null:mapNoticeToAgenda(cached[id]!);
+      if(previous!=null && previous.title==item.title && previous.note==item.note &&
+          previous.category==item.category && previous.date==item.date && previous.minutesOfDay==item.minutesOfDay){
+        changes.add((id:id,status:status));
+      }else{
+        patches[id]=NoticeUpdatePatch(id:id,title:item.title,deadline:item.deadline,
+          category:item.category,note:item.note,status:status,updatedAt:item.updatedAt);
+      }
+    }
+    final edits=patches.values.toList();
+    final snapshot=client is QingsongRelayExtensions
+        ? await client.syncAll(createItems:uploads,statusChanges:changes,updateItems:edits,deleteIds:deletes)
+        : await syncLan(client,createItems:uploads,statusChanges:changes,updateItems:edits,deleteIds:deletes);
+    if(snapshot.fromOfflineMailbox && snapshot.serverTime<lastSnapshotAt){
+      throw const QingsongException('电脑离线，信箱快照早于本机日程，已保留本机数据');
+    }
+    final warnings=[...snapshot.warnings];
+    var uploaded=0;
+    var pushed=0;
+    final completed=<String>{};
+    if(!snapshot.fromOfflineMailbox){
+      for(final item in uploads){
+        final id=snapshot.createdMap[item.clientId];
+        if(id==null){warnings.add('「${item.title}」没能同步到电脑');continue;}
+        await repository.markUploaded(item.id,id,expectedUpdatedAt:item.updatedAt);
         uploaded++;
-        // 上传前就勾了完成：远端新建的是待办，补推一次完成状态
-        if (item.isDone) {
-          try {
-            await api.setStatus(remoteId, done: true);
-            await repository.markStatusPushed(item.id, pushedDone: true);
-          } on QingsongException catch (e) {
-            warnings.add('「${item.title}」完成状态未同步：${e.message}');
-            await repository.setDone(item.id, false);
-            await repository.setDone(item.id, true); // 标记 dirty，下次重试
+        if(item.isDone){
+          try{
+            await api.setStatus(id,done:true);
+            await repository.markSynced(item.id,expectedUpdatedAt:item.updatedAt);
+            completed.add(id);
+          }on QingsongException{
+            warnings.add('「${item.title}」完成状态待重试');
           }
         }
       }
-    }
-
-    // 2. 上行完成状态
-    var statusPushed = 0;
-    for (final item in await repository.pendingStatusChanges()) {
-      try {
-        await api.setStatus(item.remoteId!, done: item.isDone);
-        await repository.markStatusPushed(item.id, pushedDone: item.isDone);
-        statusPushed++;
-      } on QingsongException catch (e) {
-        if (e.isNotFound) {
-          // 电脑上已删除：清掉 dirty，下行合并时会断开关联
-          await repository.markStatusPushed(item.id, pushedDone: item.isDone);
-        } else {
-          rethrow;
+      // A v2 PC may silently ignore new fields. Only acknowledge echoed values.
+      final byId={for(final n in snapshot.notices)n.id:n};
+      final confirmed={
+        for(final p in edits) if(byId[p.id]!=null && p.matches(byId[p.id]!))p.id,
+        for(final change in changes) if(byId[change.id]?.status==change.status && !patches.containsKey(change.id))change.id,
+      };
+      final removed=[for(final id in deletes)if(!byId.containsKey(id))id];
+      if(confirmed.length<edits.length+changes.length || removed.length<deletes.length){
+        warnings.insert(0,unsupportedEditMessage);
+      }
+      for(final item in dirty){
+        if(confirmed.contains(item.remoteId) || removed.contains(item.remoteId)){
+          await repository.markSynced(item.id,expectedUpdatedAt:item.updatedAt);
         }
       }
+      pushed=confirmed.length+removed.length;
+      await acknowledge?.call([for(final n in pending.values)if(confirmed.contains(n.id))n],removed);
     }
-
-    // 3. 下行合并
-    final notices = await api.fetchNotices();
-    return merge(
-      RelaySnapshot(notices: notices),
-      uploaded: uploaded,
-      pushed: statusPushed,
-      warnings: warnings,
-    );
+    return merge(snapshot,uploaded:uploaded,pushed:pushed,warnings:warnings,completed:completed);
   }
 
   Future<SyncResult> merge(
@@ -177,22 +152,22 @@ class QingsongSyncService {
     int uploaded = 0,
     int pushed = 0,
     List<String> warnings = const [],
-    Set<String?> completed = const {},
+    Set<String> completed = const {},
   }) async {
-    final local = await repository.getAll();
-    final dirty = {
-      for (final item in local)
-        if (item.dirty) item.remoteId: item.isDone,
+    final local=await repository.getAll();
+    final config=_config;
+    final hidden={...config.hiddenNoticeIds,...config.pendingDeleteIds};
+    final merged={
+      for(final n in snapshot.notices)n.id:completed.contains(n.id)?n.copyWith(status:'done'):n,
     };
-    final notices = [
-      for (final n in snapshot.notices)
-        if (dirty.containsKey(n.id))
-          n.copyWith(status: dirty[n.id]! ? 'done' : 'todo')
-        else if (completed.contains(n.id))
-          n.copyWith(status: 'done')
-        else
-          n,
-    ];
+    for(final item in local.where((i)=>i.dirty && i.isLinked)){
+      final id=item.remoteId!;
+      final base=merged[id]??QingsongNotice(id:id,title:item.title);
+      merged[id]=base.copyWith(title:item.title,summary:item.note,category:item.category,
+        deadline:item.deadline,status:item.isDone?'done':'todo',updatedAt:item.updatedAt);
+    }
+    for(final edit in config.pendingNoticeEdits){merged[edit.id]=edit;}
+    final notices=merged.values.where((n)=>!hidden.contains(n.id)).toList();
     final plan = planRemoteMerge(local, notices);
     await repository.applyMergePlan(plan);
 

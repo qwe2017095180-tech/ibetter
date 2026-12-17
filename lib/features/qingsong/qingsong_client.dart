@@ -40,8 +40,46 @@ class QingsongPing {
   final int protocol;
 }
 
+class NoticeUpdatePatch {
+ const NoticeUpdatePatch({required this.id,this.title,this.deadline,this.clearDeadline=false,this.category,this.note,this.status,this.updatedAt});
+ final String id;
+ final String? title,deadline,category,note,status;
+ final bool clearDeadline;
+ final int? updatedAt;
+
+ Map<String,dynamic> toJson()=> {
+  'id':id,
+  if(title!=null)'title':title,
+  if(clearDeadline || deadline!=null)'deadline':clearDeadline?null:deadline,
+  if(category!=null)'category':normalizeNoticeCategory(category!),
+  if(note!=null)'note':note,
+  if(status!=null)'status':status,
+  if(updatedAt!=null)'updatedAt':updatedAt,
+ };
+ Future<QingsongNotice?> send(QingsongApi api)=>api.updateNotice(id,title:title,deadline:deadline,clearDeadline:clearDeadline,category:category,note:note,status:status,updatedAt:updatedAt);
+ bool matches(QingsongNotice n) {
+   final expectedTitle = title == null ? null : (title!.length > 60 ? title!.substring(0, 60) : title!);
+   final expectedDetail = note == null ? null : (note!.length > 500 ? note!.substring(0, 500) : note!);
+   final expectedSummary = expectedDetail == null
+       ? null
+       : (expectedDetail.length > 40 ? expectedDetail.substring(0, 40) : expectedDetail);
+   final noteOk = expectedDetail == null ||
+       (n.detail.isNotEmpty ? n.detail == expectedDetail : n.summary == expectedSummary || n.summary == expectedDetail);
+   return n.id == id &&
+       (expectedTitle == null || n.title == expectedTitle) &&
+       (clearDeadline ? n.deadline == null : deadline == null || n.deadline == deadline) &&
+       (category == null || normalizeNoticeCategory(n.category) == normalizeNoticeCategory(category!)) &&
+       noteOk &&
+       (status == null || n.status == status);
+ }
+}
+
+const unsupportedEditMessage='电脑未确认修改，请升级轻松日程后重试。手机已保留修改';
+
 /// 同步服务依赖的接口，测试里可替换成假实现。
 abstract class QingsongApi {
+  Future<QingsongNotice?> updateNotice(String remoteId,{String? title, String? deadline, bool clearDeadline=false, String? category, String? note, String? status, int? updatedAt});
+  Future<void> deleteNotice(String remoteId);
   Future<QingsongPing> ping();
   Future<List<QingsongNotice>> fetchNotices();
 
@@ -112,6 +150,16 @@ class QingsongClient implements QingsongApi {
   }
 
   @override
+  Future<QingsongNotice?> updateNotice(String remoteId,{String? title, String? deadline, bool clearDeadline=false, String? category, String? note, String? status, int? updatedAt}) async {
+    final json=await _request('POST','/notices/update',NoticeUpdatePatch(id:remoteId,title:title,deadline:deadline,clearDeadline:clearDeadline,category:category,note:note,status:status,updatedAt:updatedAt).toJson());
+    return QingsongNotice.tryParse(json['notice']);
+  }
+  @override
+  Future<void> deleteNotice(String remoteId) async {
+    await _request('POST','/notices/delete',{'id':remoteId});
+  }
+
+  @override
   Future<QingsongPing> ping() async {
     final json = await _request('GET', '/ping');
     if (json['app'] != 'qingsong-rili') {
@@ -143,7 +191,7 @@ class QingsongClient implements QingsongApi {
             'date': it.date,
             'time': it.timeLabel,
             'note': it.note,
-            'category': it.category,
+            'category': normalizeNoticeCategory(it.category),
           },
       ],
     });

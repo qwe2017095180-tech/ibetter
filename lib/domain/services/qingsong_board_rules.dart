@@ -4,15 +4,7 @@ library;
 import '../models/agenda_item.dart';
 import '../models/qingsong_notice.dart';
 
-const List<String> kQingsongCategories = [
-  '作业',
-  '兼职',
-  '比赛',
-  '活动',
-  '志愿',
-  '通知',
-  '其他',
-];
+export '../models/agenda_item.dart' show kQingsongCategories, normalizeNoticeCategory;
 
 const Map<String, String> kQingsongCategoryEmojis = {
   '作业': '📘',
@@ -36,17 +28,11 @@ class QingsongBoardTab {
   final String emoji;
 }
 
-const List<QingsongBoardTab> kQingsongBoardTabs = [
-  QingsongBoardTab(id: 'all', label: '全部'),
-  QingsongBoardTab(id: 'todo', label: '待办', emoji: '⏳'),
-  QingsongBoardTab(id: '作业', label: '作业', emoji: '📘'),
-  QingsongBoardTab(id: '兼职', label: '兼职', emoji: '💼'),
-  QingsongBoardTab(id: '比赛', label: '比赛', emoji: '🏆'),
-  QingsongBoardTab(id: '活动', label: '活动', emoji: '🎪'),
-  QingsongBoardTab(id: '志愿', label: '志愿', emoji: '🤝'),
-  QingsongBoardTab(id: '通知', label: '通知', emoji: '📢'),
-  QingsongBoardTab(id: '其他', label: '其他', emoji: '📎'),
-  QingsongBoardTab(id: 'archive', label: '归档', emoji: '🗃️'),
+final kQingsongBoardTabs = [
+ const QingsongBoardTab(id:'all', label:'全部'),
+ const QingsongBoardTab(id:'todo',label:'待办',emoji:'⏳'),
+ for(final c in kQingsongCategories) QingsongBoardTab(id:c,label:c,emoji:kQingsongCategoryEmojis[c]!),
+ const QingsongBoardTab(id:'archive',label:'归档',emoji:'🗃️'),
 ];
 
 /// Parses `YYYY-MM-DD HH:mm` (exact minute) or `YYYY-MM-DD` (end of day 23:59:59).
@@ -135,9 +121,6 @@ NoticeCountdown computeNoticeCountdown(String? deadline, DateTime now) {
   );
 }
 
-String normalizeNoticeCategory(String raw) =>
-    kQingsongCategories.contains(raw) ? raw : '其他';
-
 /// Merges cached PC notices with any unlinked local phone [AgendaItem]s.
 List<QingsongNotice> mergeBoardItems(
   List<QingsongNotice> cachedNotices,
@@ -152,7 +135,7 @@ List<QingsongNotice> mergeBoardItems(
     }
     merged.add(
       QingsongNotice(
-        id: 'local:${item.id}',
+        id: item.remoteId ?? 'local:${item.id}',
         title: item.title,
         summary: item.note,
         detail: item.note,

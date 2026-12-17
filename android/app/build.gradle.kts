@@ -69,6 +69,7 @@ android {
 
     buildTypes {
         release {
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
             // Use permanent release keystore when configured (CI secrets or android/key.properties);
             // fall back to debug signing only for local development convenience.
             signingConfig = if (hasReleaseSigning) {
@@ -91,5 +92,7 @@ flutter {
 }
 
 dependencies {
+    implementation("com.journeyapps:zxing-android-embedded:4.3.0")
+    implementation("com.google.zxing:core:3.5.3")
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")
 }

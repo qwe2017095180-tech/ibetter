@@ -58,6 +58,9 @@ abstract class AgendaRepository {
   Future<int> create(AgendaDraft d);
 
   /// 已关联远端的条目会被标记 dirty，等待下次同步推给电脑。
+  Future<void> updateContent(int id, {required String title, required String date, int? minutesOfDay, required String note, required String category});
+  Future<List<AgendaItem>> pendingDirtyItems();
+  Future<void> markSynced(int id, {required int expectedUpdatedAt});
   Future<void> setDone(int id, bool done);
 
   /// 未关联远端的直接删除；已关联的只隐藏，防止同步时被拉回来。
@@ -68,7 +71,7 @@ abstract class AgendaRepository {
 
   /// 需要上行完成状态：dirty 且已有 remoteId。
   Future<List<AgendaItem>> pendingStatusChanges();
-  Future<void> markUploaded(int id, String remoteId);
+  Future<void> markUploaded(int id, String remoteId,{int? expectedUpdatedAt});
 
   /// 推送成功后清除 dirty；若期间状态又被改动（与 [pushedDone] 不同）则保留。
   Future<void> markStatusPushed(int id, {required bool pushedDone});

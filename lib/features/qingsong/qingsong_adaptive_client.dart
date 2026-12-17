@@ -45,21 +45,19 @@ class QingsongAdaptiveClient implements QingsongRelayExtensions {
   Future<RelaySnapshot> syncAll({
     List<AgendaItem> createItems = const [],
     List<StatusChange> statusChanges = const [],
+    List<NoticeUpdatePatch> updateItems = const [],
+    List<String> deleteIds = const [],
   }) => _route((api) async {
     if (api is QingsongRelayExtensions) {
-      return api.syncAll(createItems: createItems, statusChanges: statusChanges);
+      return api.syncAll(createItems: createItems, statusChanges: statusChanges,updateItems:updateItems,deleteIds:deleteIds);
     }
-    // The v1 bridge deduplicates creates by clientId if a response was lost.
-    final created = createItems.isEmpty ? <String, String>{} : await api.createItems(createItems);
-    for (final change in statusChanges) {
-      try {
-        await api.setStatus(change.id, done: change.status == 'done');
-      } on QingsongException catch (e) {
-        if (!e.isNotFound) rethrow;
-      }
-    }
-    return RelaySnapshot(notices: await api.fetchNotices(), createdMap: created);
+    return syncLan(api,createItems:createItems,statusChanges:statusChanges,updateItems:updateItems,deleteIds:deleteIds);
   });
+
+  @override
+  Future<QingsongNotice?> updateNotice(String remoteId,{String? title, String? deadline, bool clearDeadline=false, String? category, String? note, String? status, int? updatedAt}) => _route((api)=>api.updateNotice(remoteId,title:title,deadline:deadline,clearDeadline:clearDeadline,category:category,note:note,status:status,updatedAt:updatedAt));
+  @override
+  Future<void> deleteNotice(String remoteId)=>_route((api)=>api.deleteNotice(remoteId));
 
   @override
   Future<QingsongPing> ping() => _route((api) => api.ping());
@@ -77,4 +75,36 @@ class QingsongAdaptiveClient implements QingsongRelayExtensions {
   @override
   Future<String> triggerRemoteOrganize({String? extractStrength}) =>
       _requiredRelay.triggerRemoteOrganize(extractStrength: extractStrength);
+}
+
+Future<RelaySnapshot> syncLan(QingsongApi api,{List<AgendaItem> createItems=const [],List<StatusChange> statusChanges = const [],
+    List<NoticeUpdatePatch> updateItems = const [],
+    List<String> deleteIds = const [],}) async {
+ final created=createItems.isEmpty?<String,String>{}:await api.createItems(createItems);
+ final warnings=<String>[];
+ for(final change in statusChanges){
+   try{
+     await api.setStatus(change.id,done:change.status=='done');
+   }on QingsongException catch(e){
+     if(!e.isNotFound) rethrow;
+     warnings.add('电脑上未找到这条日程');
+   }
+ }
+ for(final patch in updateItems){
+   try{
+     await patch.send(api);
+   }on QingsongException catch(e){
+     if(!e.isNotFound && e.statusCode!=400) rethrow;
+     warnings.add(unsupportedEditMessage);
+   }
+ }
+ for(final id in deleteIds){
+   try{
+     await api.deleteNotice(id);
+   }on QingsongException catch(e){
+     if(!e.isNotFound && e.statusCode!=400) rethrow;
+     warnings.add(unsupportedEditMessage);
+   }
+ }
+ return RelaySnapshot(notices:await api.fetchNotices(),createdMap:created,warnings:warnings);
 }

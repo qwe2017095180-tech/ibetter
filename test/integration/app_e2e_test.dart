@@ -270,9 +270,9 @@ void main() {
       await tester.tap(find.byIcon(Icons.more_horiz));
       await tester.pumpAndSettle();
       expect(find.text('更多'), findsOneWidget);
-      await tester.scrollUntilVisible(find.text('粘贴配对口令一键配对'),200,
-        scrollable:find.byType(Scrollable).first);
-      expect(find.text('粘贴配对口令一键配对'),findsOneWidget);
+      await tester.scrollUntilVisible(find.text('粘贴口令配对'), 200,
+        scrollable: find.byType(Scrollable).first);
+      expect(find.text('粘贴口令配对'), findsOneWidget);
 
       await disposeTree(tester);
     });

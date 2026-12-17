@@ -57,7 +57,7 @@ class AgendaUpdate {
   /// 回填远端 id（自己上行过去的那条）。
   final String? remoteId;
 
-  /// 覆盖日期/时间/标题/备注/分类/来源（只对来自轻松日程的条目）。
+  /// 覆盖日期/时间/标题/备注/分类/来源。
   final RemoteAgendaEntry? content;
   final bool? isDone;
 
@@ -135,7 +135,7 @@ RemoteAgendaEntry? mapNoticeToAgenda(QingsongNotice n) {
     minutesOfDay: minutes,
     title: _truncate(title, agendaTitleMaxLength),
     note: note,
-    category: n.category.isEmpty ? '其他' : n.category,
+    category: normalizeNoticeCategory(n.category),
     origin: n.group,
     isDone: n.isDone,
   );
@@ -184,11 +184,13 @@ MergePlan planRemoteMerge(List<AgendaItem> local, List<QingsongNotice> notices) 
       continue;
     }
 
+    if (l.dirty) continue;
     if (l.source == AgendaSource.local) {
-      // 手机上新建的：内容以手机为准，只同步关联和完成状态；电脑上忽略了也不删手机上的
-      final done = (!l.dirty && !n.isSkipped && l.isDone != n.isDone) ? n.isDone : null;
-      if (linkByExternal || done != null) {
-        updates.add(AgendaUpdate(id: l.id, remoteId: linkByExternal ? n.id : null, isDone: done));
+      final done = !n.isSkipped && l.isDone != n.isDone ? n.isDone : null;
+      final content = l.isLinked && (n.updatedAt ?? 0) > l.updatedAt &&
+          entry != null && !_sameContent(l,entry) ? entry : null;
+      if (linkByExternal || done != null || content != null) {
+        updates.add(AgendaUpdate(id:l.id, remoteId:linkByExternal ? n.id : null,content:content,isDone:done));
       }
       continue;
     }
@@ -199,7 +201,7 @@ MergePlan planRemoteMerge(List<AgendaItem> local, List<QingsongNotice> notices) 
       continue;
     }
     final content = _sameContent(l, entry) ? null : entry;
-    final done = (!l.dirty && l.isDone != entry.isDone) ? entry.isDone : null;
+    final done = (l.isDone != entry.isDone) ? entry.isDone : null;
     if (content != null || done != null) {
       updates.add(AgendaUpdate(id: l.id, content: content, isDone: done));
     }

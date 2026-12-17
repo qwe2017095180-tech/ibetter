@@ -34,6 +34,8 @@ class NativeBridge {
     }
   }
 
+  Future<String?> scanQrCode()=>_invoke<String>('scanQrCode');
+
   Future<void> configureQingsongBackground(Map<String, dynamic> settings) async {
     await _invoke<void>('configureQingsongBackground', settings);
   }

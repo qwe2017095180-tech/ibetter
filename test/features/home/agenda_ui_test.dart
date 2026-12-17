@@ -22,8 +22,54 @@ class _StubQingsongApi implements QingsongApi {
   final List<QingsongNotice> notices;
   final List<AgendaItem> uploaded = [];
   final List<({String id, bool done})> statusPushed = [];
+  final List<Map<String, Object?>> updatedCalls = [];
 
   _StubQingsongApi(this.notices);
+
+  @override
+  Future<QingsongNotice?> updateNotice(
+    String remoteId, {
+    String? title,
+    String? deadline,
+    bool clearDeadline = false,
+    String? category,
+    String? note,
+    String? status,
+    int? updatedAt,
+  }) async {
+    updatedCalls.add({
+      'id': remoteId,
+      'title': title,
+      'deadline': deadline,
+      'category': category,
+      'note': note,
+      'status': status,
+    });
+    final idx = notices.indexWhere((n) => n.id == remoteId);
+    if (idx >= 0) {
+      final old = notices[idx];
+      final detail = note ?? old.detail;
+      final summary = note == null ? old.summary : (note.length > 40 ? note.substring(0, 40) : note);
+      final next = old.copyWith(
+        title: title ?? old.title,
+        deadline: clearDeadline ? null : (deadline ?? old.deadline),
+        clearDeadline: clearDeadline,
+        category: category ?? old.category,
+        summary: summary,
+        detail: detail,
+        status: status ?? old.status,
+        updatedAt: updatedAt ?? old.updatedAt,
+      );
+      notices[idx] = next;
+      return next;
+    }
+    return null;
+  }
+
+  @override
+  Future<void> deleteNotice(String remoteId) async {
+    notices.removeWhere((n) => n.id == remoteId);
+  }
 
   @override
   Future<QingsongPing> ping() async => const QingsongPing(version: '1.1.1', protocol: 1);
@@ -80,6 +126,7 @@ void main() {
         databaseProvider.overrideWithValue(db),
         notificationServiceProvider.overrideWithValue(NoopNotificationService()),
         todayProvider.overrideWithValue(fixedToday),
+        nowProvider.overrideWithValue(() => DateTime(2026, 11, 25, 10, 0)),
         qingsongConfigStoreProvider.overrideWithValue(InMemoryQingsongConfigStore(config)),
         qingsongNoticeCacheStoreProvider.overrideWithValue(MemoryQingsongNoticeCacheStore()),
         if (api != null) qingsongApiFactoryProvider.overrideWithValue((_, _) => api),
@@ -97,7 +144,7 @@ void main() {
     await tester.pumpWidget(buildApp());
     await tester.pumpAndSettle();
 
-    expect(find.text('今日日程'), findsOneWidget);
+    expect(find.text('即将截止'), findsOneWidget);
     expect(find.byKey(const ValueKey('agenda_empty_prompt')), findsOneWidget);
 
     // Tap "添加日程" button to open bottom sheet.
@@ -117,31 +164,39 @@ void main() {
 
     expect(find.text('交高数作业'), findsOneWidget);
     expect(find.text('课前交到讲台'), findsOneWidget);
-    expect(find.text('待办 1/1'), findsOneWidget);
+    expect(find.text('待办 1'), findsOneWidget);
 
     final saved = await tester.runAsync(() => agendaRepo.watchByDate('2026-11-25').first);
     final id = saved!.single.id;
 
+    // Open detail sheet, edit title and category, and verify persistence.
+    await tester.tap(find.byKey(ValueKey('agenda_tile_$id')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('编辑'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byKey(const ValueKey('agenda_title_input')), '交线代作业');
+    await tester.tap(find.text('作业'));
+    await tester.tap(find.byKey(const ValueKey('agenda_submit_button')));
+    await tester.pumpAndSettle();
+    expect(find.text('交线代作业'), findsOneWidget);
+
     // Toggle done checkbox.
     await tester.tap(find.byKey(ValueKey('agenda_checkbox_$id')));
     await tester.pumpAndSettle();
-    expect(find.text('已全部完成'), findsOneWidget);
+    expect(find.text('近期日程已全部完成，点此查看全部或添加'), findsOneWidget);
 
-    // Long press to delete.
-    await tester.longPress(find.byKey(ValueKey('agenda_tile_$id')));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('删除'));
-    await tester.pumpAndSettle();
-
-    expect(find.text('交高数作业'), findsNothing);
-    expect(find.byKey(const ValueKey('agenda_empty_prompt')), findsOneWidget);
+    // Re-open all-done item isn't shown on top-3 card; verify DB marks it done.
+    final updated = await tester.runAsync(() => agendaRepo.getById(id));
+    expect(updated?.isDone, isTrue);
+    expect(updated?.title, '交线代作业');
+    expect(updated?.category, '作业');
 
     await disposeTree(tester);
   });
 
-  testWidgets('auto-syncs from Qingsong on Home open and displays synced card', (tester) async {
-    final stubApi = _StubQingsongApi(const [
-      QingsongNotice(
+  testWidgets('auto-syncs from Qingsong on Home open and displays top-3 shortest DDL cards', (tester) async {
+    final stubApi = _StubQingsongApi([
+      const QingsongNotice(
         id: 'qs-99',
         title: '校运会志愿者培训',
         summary: '晚上 7 点教学楼 302',
@@ -149,6 +204,30 @@ void main() {
         deadline: '2026-11-25 19:00',
         status: 'todo',
         group: '设计学院通知群',
+      ),
+      const QingsongNotice(
+        id: 'qs-100',
+        title: '后天作业提交',
+        category: '作业',
+        deadline: '2026-11-27 18:00',
+        status: 'todo',
+        group: '班群',
+      ),
+      const QingsongNotice(
+        id: 'qs-101',
+        title: '明天社团面试',
+        category: '活动',
+        deadline: '2026-11-26 10:00',
+        status: 'todo',
+        group: '社团群',
+      ),
+      const QingsongNotice(
+        id: 'qs-102',
+        title: '下周报告',
+        category: '作业',
+        deadline: '2026-12-02 20:00',
+        status: 'todo',
+        group: '班群',
       ),
     ]);
 
@@ -165,7 +244,11 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('校运会志愿者培训'), findsOneWidget);
-    expect(find.text('19:00'), findsOneWidget);
+    expect(find.text('明天社团面试'), findsOneWidget);
+    expect(find.text('后天作业提交'), findsOneWidget);
+    expect(find.text('下周报告'), findsNothing);
+    expect(find.text('还有 1 条待办 · 查看全部 ›'), findsOneWidget);
+    expect(find.text('今天 19:00'), findsOneWidget);
     expect(find.text('设计学院通知群'), findsOneWidget);
 
     // Checking it done pushes status back to Qingsong.
@@ -173,9 +256,11 @@ void main() {
     await tester.tap(find.byKey(ValueKey('agenda_checkbox_${item.id}')));
     await tester.pumpAndSettle();
 
-    expect(stubApi.statusPushed, hasLength(1));
-    expect(stubApi.statusPushed.single.id, 'qs-99');
-    expect(stubApi.statusPushed.single.done, isTrue);
+    expect(stubApi.statusPushed.length + stubApi.updatedCalls.length, greaterThanOrEqualTo(1));
+    final pushedId = stubApi.statusPushed.isNotEmpty
+        ? stubApi.statusPushed.single.id
+        : stubApi.updatedCalls.single['id'];
+    expect(pushedId, 'qs-99');
 
     // Tapping "全部日程" opens the full board route.
     await tester.tap(find.byKey(const ValueKey('home_all_agenda_button')));

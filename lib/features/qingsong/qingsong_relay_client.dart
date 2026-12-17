@@ -59,6 +59,7 @@ class RelaySnapshot {
     final push = QingsongPushAlert.parse(data['push']);
     final ids = data['createdMap'];
     final errors = data['errors'];
+    final warnings=data['warnings'];
     final ts = data['serverTime'] ?? data['ts'] ?? data['updatedAt'];
     return RelaySnapshot(
       notices: notices,
@@ -72,6 +73,8 @@ class RelaySnapshot {
               e.key as String: e.value as String,
       },
       warnings: [
+        if(data['warning']!=null) data['warning'].toString(),
+        if(warnings is List) for(final w in warnings) w.toString(),
         if (errors is List)
           for (final e in errors) e.toString(),
       ],
@@ -84,6 +87,8 @@ abstract interface class QingsongRelayExtensions implements QingsongApi {
   Future<RelaySnapshot> syncAll({
     List<AgendaItem> createItems = const [],
     List<StatusChange> statusChanges = const [],
+    List<NoticeUpdatePatch> updateItems = const [],
+    List<String> deleteIds = const [],
   });
   Future<String> triggerRemoteOrganize({String? extractStrength});
 }
@@ -197,7 +202,7 @@ class QingsongRelayClient implements QingsongRelayExtensions {
   @override
   Future<QingsongPing> ping() async {
     try {
-      final data = await _request('ping', 'pong', {'client': 'ibetter', 'version': '1.7.0'});
+      final data = await _request('ping', 'pong', {'client': 'ibetter', 'version': '1.7.2'});
       return QingsongPing(version: data['version']?.toString() ?? '?', protocol: 2);
     } on TimeoutException {
       await _offline();
@@ -216,6 +221,8 @@ class QingsongRelayClient implements QingsongRelayExtensions {
   Future<RelaySnapshot> syncAll({
     List<AgendaItem> createItems = const [],
     List<StatusChange> statusChanges = const [],
+    List<NoticeUpdatePatch> updateItems = const [],
+    List<String> deleteIds = const [],
   }) async {
     try {
       final data = await _request('sync_request', 'sync_response', {
@@ -227,16 +234,18 @@ class QingsongRelayClient implements QingsongRelayExtensions {
               'date': item.date,
               'time': item.timeLabel,
               'note': item.note,
-              'category': item.category,
+              'category': normalizeNoticeCategory(item.category),
             },
         ],
+        'updateItems':[for(final patch in updateItems)patch.toJson()],
+        'deleteIds':deleteIds,
         'statusChanges': [
           for (final change in statusChanges) {'id': change.id, 'status': change.status},
         ],
       });
       return RelaySnapshot.parse(data) ?? (throw const QingsongException('电脑返回的日程快照不完整'));
     } on TimeoutException {
-      if (createItems.isNotEmpty || statusChanges.isNotEmpty) {
+      if (createItems.isNotEmpty || statusChanges.isNotEmpty || updateItems.isNotEmpty || deleteIds.isNotEmpty) {
         throw const QingsongException('电脑未确认，手机修改已保留，请稍后同步');
       }
       return _offline();
@@ -319,6 +328,20 @@ class QingsongRelayClient implements QingsongRelayExtensions {
   @override
   Future<Map<String, String>> createItems(List<AgendaItem> items) async =>
       (await syncAll(createItems: items)).createdMap;
+  @override
+  Future<QingsongNotice?> updateNotice(String remoteId,{String? title, String? deadline, bool clearDeadline=false, String? category, String? note, String? status, int? updatedAt}) async {
+    final patch=NoticeUpdatePatch(id:remoteId,title:title,deadline:deadline,clearDeadline:clearDeadline,category:category,note:note,status:status,updatedAt:updatedAt);
+    final snapshot=await syncAll(updateItems:[patch]);
+    final result=snapshot.notices.where(patch.matches).firstOrNull;
+    if(result==null || snapshot.warnings.isNotEmpty) throw const QingsongException(unsupportedEditMessage);
+    return result;
+  }
+  @override
+  Future<void> deleteNotice(String remoteId) async {
+    final snapshot=await syncAll(deleteIds:[remoteId]);
+    if(snapshot.warnings.isNotEmpty || snapshot.notices.any((n)=>n.id==remoteId)) throw const QingsongException(unsupportedEditMessage);
+  }
+
   @override
   Future<void> setStatus(String remoteId, {required bool done}) async {
     await setNoticeStatus(remoteId, done ? 'done' : 'todo');

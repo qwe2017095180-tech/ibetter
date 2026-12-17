@@ -17,6 +17,7 @@ import '../../domain/models/qingsong_notice.dart';
 import '../../domain/services/qingsong_board_rules.dart';
 import '../home/widgets/add_agenda_sheet.dart';
 import 'qingsong_config.dart';
+import 'qingsong_category_badge.dart';
 import 'qingsong_providers.dart';
 
 /// Full-screen 「轻松日程」 schedule & notification board mirrored from PC web UI.
@@ -55,28 +56,7 @@ class _QingsongBoardPageState extends ConsumerState<QingsongBoardPage> {
       ..showSnackBar(SnackBar(content: Text(hint)));
   }
 
-  Future<void> _deleteLocal(QingsongNotice notice) async {
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('删除本地日程'),
-        content: Text('确定删除「${notice.title}」吗？'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(ctx).pop(true),
-            child: const Text('删除'),
-          ),
-        ],
-      ),
-    );
-    if (confirmed == true) {
-      await ref.read(qingsongNoticesProvider.notifier).deleteLocalNotice(notice);
-    }
-  }
+  Future<void> _deleteLocal(QingsongNotice notice)=>confirmAgendaRemoval(context,ref,notice);
 
   String _syncCaption(QingsongConfig? config, int activeCount) {
     if (config == null || !config.isConfigured) {
@@ -98,12 +78,11 @@ class _QingsongBoardPageState extends ConsumerState<QingsongBoardPage> {
   }
 
   Future<void> _openDetailSheet(QingsongNotice notice, DateTime now) async {
-    final style = _categoryStyle(notice.category);
+
+    void edit(BuildContext ctx){Navigator.pop(ctx);showEditNoticeSheet(context,notice);}
     final countdown = computeNoticeCountdown(notice.deadline, now);
     final deadlineStr = formatNoticeDeadline(notice.deadline, now);
-    final bodyText = notice.detail.isNotEmpty
-        ? notice.detail
-        : (notice.summary.isNotEmpty ? notice.summary : '暂无详细正文');
+    final bodyText=notice.detail.isNotEmpty?notice.detail:(notice.summary.isNotEmpty?notice.summary:'暂无详细正文');
 
     await showModalBottomSheet<void>(
       context: context,
@@ -135,7 +114,7 @@ class _QingsongBoardPageState extends ConsumerState<QingsongBoardPage> {
                 const SizedBox(height: 14),
                 Row(
                   children: [
-                    _CategoryBadge(category: notice.category, style: style),
+                    AgendaCategoryBadge(category:notice.category),
                     if (notice.isTodo) ...[
                       const SizedBox(width: 8),
                       const _TodoFlag(),
@@ -161,6 +140,8 @@ class _QingsongBoardPageState extends ConsumerState<QingsongBoardPage> {
                   ),
                 ),
                 const SizedBox(height: 12),
+                if(notice.summary.isNotEmpty && notice.summary!=bodyText)
+                  Padding(padding:const EdgeInsets.only(bottom:8),child:Text(notice.summary)),
                 Container(
                   width: double.infinity,
                   padding: const EdgeInsets.all(14),
@@ -179,7 +160,7 @@ class _QingsongBoardPageState extends ConsumerState<QingsongBoardPage> {
                   ),
                 ),
                 const SizedBox(height: 14),
-                Container(
+                InkWell(onTap:()=>edit(ctx),child:Container(
                   padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
                   decoration: BoxDecoration(
                     color: const Color(0xFFF8FAFC),
@@ -205,8 +186,11 @@ class _QingsongBoardPageState extends ConsumerState<QingsongBoardPage> {
                         _CountdownPill(countdown: countdown, isTodo: notice.isTodo),
                     ],
                   ),
-                ),
-                const SizedBox(height: 18),
+                )),
+                Row(children:[
+                  TextButton.icon(onPressed:()=>edit(ctx),icon:const Icon(Icons.edit_outlined),label:const Text('编辑')),
+                  if(!notice.isLocalOnly)TextButton.icon(onPressed:(){Navigator.pop(ctx);_deleteLocal(notice);},icon:const Icon(Icons.delete_outline),label:const Text('删除')),
+                ]),
                 _NoticeActionRow(
                   notice: notice,
                   fullWidth: true,
@@ -646,7 +630,7 @@ class _NoticeBoardCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final style = _categoryStyle(notice.category);
+
     final countdown = computeNoticeCountdown(notice.deadline, now);
     final deadlineStr = formatNoticeDeadline(notice.deadline, now);
     final preview = notice.summary.isNotEmpty ? notice.summary : notice.detail;
@@ -679,7 +663,7 @@ class _NoticeBoardCard extends StatelessWidget {
               children: [
                 Row(
                   children: [
-                    _CategoryBadge(category: notice.category, style: style),
+                    AgendaCategoryBadge(category:notice.category),
                     const SizedBox(width: 10),
                     Expanded(
                       child: Text(
@@ -897,58 +881,6 @@ class _NoticeActionRow extends StatelessWidget {
       );
     }
     return Wrap(spacing: 8, runSpacing: 6, crossAxisAlignment: WrapCrossAlignment.center, children: buttons);
-  }
-}
-
-class _CategoryStyle {
-  const _CategoryStyle({required this.bg, required this.fg});
-
-  final Color bg;
-  final Color fg;
-}
-
-_CategoryStyle _categoryStyle(String category) => switch (category) {
-      '作业' => const _CategoryStyle(bg: Color(0xFFE6F4FE), fg: Color(0xFF0369A1)),
-      '兼职' => const _CategoryStyle(bg: Color(0xFFFFF1E6), fg: Color(0xFFC2410C)),
-      '比赛' => const _CategoryStyle(bg: Color(0xFFF3E8FF), fg: Color(0xFF7E22CE)),
-      '活动' => const _CategoryStyle(bg: Color(0xFFE6FBF3), fg: Color(0xFF047857)),
-      '志愿' => const _CategoryStyle(bg: Color(0xFFFFEAF0), fg: Color(0xFFBE123C)),
-      '通知' => const _CategoryStyle(bg: Color(0xFFFEF5E6), fg: Color(0xFFB45309)),
-      _ => const _CategoryStyle(bg: Color(0xFFF1F5F9), fg: Color(0xFF475569)),
-    };
-
-class _CategoryBadge extends StatelessWidget {
-  const _CategoryBadge({required this.category, required this.style});
-
-  final String category;
-  final _CategoryStyle style;
-
-  @override
-  Widget build(BuildContext context) {
-    final norm = normalizeNoticeCategory(category);
-    final emoji = kQingsongCategoryEmojis[norm] ?? '📎';
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
-      decoration: BoxDecoration(
-        color: style.bg,
-        borderRadius: BorderRadius.circular(12),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Text(emoji, style: const TextStyle(fontSize: 12)),
-          const SizedBox(width: 4),
-          Text(
-            norm,
-            style: TextStyle(
-              fontSize: 12,
-              fontWeight: FontWeight.w600,
-              color: style.fg,
-            ),
-          ),
-        ],
-      ),
-    );
   }
 }
 

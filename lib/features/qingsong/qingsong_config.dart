@@ -4,12 +4,16 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
 
+import '../../domain/models/qingsong_notice.dart';
 import 'qingsong_client.dart';
 import 'qingsong_relay_crypto.dart';
 
 /// 手机端保存的「轻松日程」连接配置（docs/QINGSONG_INTEGRATION.md §6）。
 class QingsongConfig {
   const QingsongConfig({
+    this.pendingNoticeEdits=const [],
+    this.pendingDeleteIds=const [],
+    this.hiddenNoticeIds=const [],
     this.lastSyncAt,
     this.address = '',
     this.token = '',
@@ -27,6 +31,9 @@ class QingsongConfig {
     this.notifiedPushIds = const <String>[],
     this.lastSnapshotAt = 0,
   });
+  final List<QingsongNotice> pendingNoticeEdits;
+  final List<String> pendingDeleteIds;
+  final List<String> hiddenNoticeIds;
   final int? lastSyncAt;
   final String address;
   final String token;
@@ -56,6 +63,9 @@ class QingsongConfig {
       ids.toList().reversed.toSet().take(100).toList().reversed.toList();
 
   QingsongConfig copyWith({
+    List<QingsongNotice>? pendingNoticeEdits,
+    List<String>? pendingDeleteIds,
+    List<String>? hiddenNoticeIds,
     int? lastSyncAt,
     bool clearLastSyncAt = false,
     String? address,
@@ -78,6 +88,9 @@ class QingsongConfig {
         (relaySecret != null && relaySecret != this.relaySecret) ||
         (relayUrl != null && relayUrl != this.relayUrl);
     return QingsongConfig(
+      pendingNoticeEdits:pendingNoticeEdits??this.pendingNoticeEdits,
+      pendingDeleteIds:pendingDeleteIds??this.pendingDeleteIds,
+      hiddenNoticeIds:hiddenNoticeIds??this.hiddenNoticeIds,
       lastSyncAt: clearLastSyncAt || changed ? null : (lastSyncAt ?? this.lastSyncAt),
       address: address ?? this.address,
       token: token ?? this.token,
@@ -101,6 +114,9 @@ class QingsongConfig {
 
   Map<String, dynamic> toJson() => {
     if (lastSyncAt != null) 'lastSyncAt': lastSyncAt,
+    'pendingNoticeEdits':[for(final n in pendingNoticeEdits)n.toJson()],
+    'pendingDeleteIds':pendingDeleteIds,
+    'hiddenNoticeIds':hiddenNoticeIds,
     'address': address,
     'token': token,
     'autoSync': autoSync,
@@ -121,10 +137,14 @@ class QingsongConfig {
   factory QingsongConfig.fromJson(Map<String, dynamic> json) {
     String string(String key, [String fallback = '']) =>
         json[key] is String ? (json[key] as String).trim() : fallback;
+    List<dynamic> list(String key)=>json[key] is List ? json[key] as List : const [];
     final ids = json['notifiedPushIds'];
     final minutes = json['deadlineReminderMinutes'];
     final last = json['lastSyncAt'];
     return QingsongConfig(
+      pendingNoticeEdits:list('pendingNoticeEdits').map(QingsongNotice.tryParse).whereType<QingsongNotice>().toList(),
+      pendingDeleteIds:list('pendingDeleteIds').whereType<String>().toList(),
+      hiddenNoticeIds:list('hiddenNoticeIds').whereType<String>().toList(),
       lastSyncAt: last is num ? last.toInt() : null,
       address: string('address', ''),
       token: string('token').toUpperCase(),
@@ -191,7 +211,9 @@ class FileQingsongConfigStore implements QingsongConfigStore {
     try {
       final f = await _file();
       await f.parent.create(recursive: true);
-      await f.writeAsString(jsonEncode(config.toJson()));
+      final temp=File('${f.path}.tmp');
+      await temp.writeAsString(jsonEncode(config.toJson()),flush:true);
+      await temp.rename(f.path);
     } catch (e) {
       debugPrint('Failed to save qingsong config: $e');
     }

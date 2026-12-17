@@ -14,9 +14,11 @@ class MainActivity : FlutterActivity() {
     companion object {
         private const val UPDATER_CHANNEL = "com.ibetter.clone.ibetter/updater"
         private const val NATIVE_BRIDGE_CHANNEL = "com.ibetter.clone.ibetter/native_bridge"
+        private const val SCAN_QR_REQUEST_CODE = 10043
         private const val PICK_IMAGE_REQUEST_CODE = 10042
     }
 
+    private var pendingScanResult: MethodChannel.Result? = null
     private var pendingImageResult: MethodChannel.Result? = null
     private var pendingImageSlot: String = "avatar"
     private var soundPlayer: SoundEffectsPlayer? = null
@@ -121,6 +123,20 @@ class MainActivity : FlutterActivity() {
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, NATIVE_BRIDGE_CHANNEL)
             .setMethodCallHandler { call, result ->
                 when (call.method) {
+                    "scanQrCode" -> {
+                        if (pendingScanResult != null) {
+                            result.success(null)
+                        } else {
+                            pendingScanResult = result
+                            try {
+                                @Suppress("DEPRECATION")
+                                startActivityForResult(QrScanActivity.intentFor(this), SCAN_QR_REQUEST_CODE)
+                            } catch (_: Exception) {
+                                pendingScanResult = null
+                                result.success(null)
+                            }
+                        }
+                    }
                     "configureQingsongBackground" -> {
                         runCatching { QingsongBackgroundStore.configure(this, call.arguments as Map<*, *>) }
                         result.success(null)
@@ -262,6 +278,12 @@ class MainActivity : FlutterActivity() {
         resultCode: Int,
         data: android.content.Intent?,
     ) {
+        if (requestCode == SCAN_QR_REQUEST_CODE) {
+            val callback = pendingScanResult
+            pendingScanResult = null
+            callback?.success(if (resultCode == RESULT_OK) QrScanActivity.resultText(data) else null)
+            return
+        }
         if (requestCode == PICK_IMAGE_REQUEST_CODE) {
             val callback = pendingImageResult
             pendingImageResult = null

@@ -20,6 +20,11 @@ import 'package:ibetter/features/reminders/notification_service.dart';
 import 'package:material_ui/material_ui.dart';
 
 class _BoardFakeApi implements QingsongApi {
+  @override
+  Future<QingsongNotice?> updateNotice(String remoteId,{String? title, String? deadline, bool clearDeadline=false, String? category, String? note, String? status, int? updatedAt}) => throw UnimplementedError();
+  @override
+  Future<void> deleteNotice(String remoteId)=> throw UnimplementedError();
+
   _BoardFakeApi({
     List<QingsongNotice>? remoteNotices,
     this.rejectNonTodoStatus = false,

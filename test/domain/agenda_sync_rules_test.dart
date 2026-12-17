@@ -2,6 +2,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:ibetter/domain/models/agenda_item.dart';
 import 'package:ibetter/domain/models/qingsong_notice.dart';
 import 'package:ibetter/domain/services/agenda_sync_rules.dart';
+import 'package:ibetter/domain/services/home_agenda.dart';
 
 void main() {
   group('parseDeadline', () {
@@ -146,9 +147,64 @@ void main() {
       expect(u1.isDone, isTrue);
       expect(u1.content, isNull); // local content untouched
 
-      final u2 = plan.updates.singleWhere((u) => u.id == 2);
-      expect(u2.content?.title, '已有远端项（改名）');
-      expect(u2.isDone, isNull); // dirty item keeps local done status
+      // Dirty item protects both local content and local done status until pushed.
+      expect(plan.updates.where((u) => u.id == 2), isEmpty);
+    });
+
+    test('pulls PC edits for clean linked local items and normalizes legacy 日程 category', () {
+      const local = [
+        AgendaItem(
+          id: 10,
+          date: '2026-11-25',
+          title: '旧标题',
+          category: '日程',
+          clientId: 'ib-10',
+          remoteId: 'n10',
+          source: AgendaSource.local,
+          dirty: false,
+          updatedAt: 1000,
+        ),
+      ];
+      const notices = [
+        QingsongNotice(
+          id: 'n10',
+          title: '电脑改后的标题',
+          deadline: '2026-11-26 14:30',
+          category: '作业',
+          summary: '补充说明',
+          status: 'todo',
+          externalId: 'ib-10',
+          updatedAt: 2000,
+        ),
+      ];
+      final plan = planRemoteMerge(local, notices);
+      final u = plan.updates.single;
+      expect(u.id, 10);
+      expect(u.content?.title, '电脑改后的标题');
+      expect(u.content?.date, '2026-11-26');
+      expect(u.content?.minutesOfDay, 14 * 60 + 30);
+      expect(u.content?.category, '作业');
+      expect(normalizeNoticeCategory('日程'), '其他');
+      expect(normalizeNoticeCategory('通知'), '通知');
+    });
+
+    test('selectHomeAgenda prioritizes shortest DDL (overdue first), caps at 3, tracks remaining', () {
+      const items = [
+        AgendaItem(id: 1, date: '2026-11-28', minutesOfDay: 600, title: '最远', clientId: 'a'),
+        AgendaItem(id: 2, date: '2026-11-24', minutesOfDay: 1200, title: '已逾期', clientId: 'b'),
+        AgendaItem(id: 3, date: '2026-11-25', minutesOfDay: 1080, title: '今晚DDL', clientId: 'c'),
+        AgendaItem(id: 4, date: '2026-11-26', title: '明天全天', clientId: 'd'),
+        AgendaItem(id: 5, date: '2026-11-23', title: '已完成不占名额', clientId: 'e', isDone: true),
+      ];
+      final picked = selectHomeAgenda(items);
+      expect(picked.total, 4);
+      expect(picked.remaining, 1);
+      expect(picked.allDone, isFalse);
+      expect(picked.items.map((e) => e.id), [2, 3, 4]);
+
+      final allDone = selectHomeAgenda([items.last]);
+      expect(allDone.items, isEmpty);
+      expect(allDone.allDone, isTrue);
     });
   });
 }

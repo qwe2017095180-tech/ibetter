@@ -14,10 +14,13 @@ import '../../../core/widgets/common.dart';
 import '../../../domain/date_key.dart' as dk;
 import '../../../domain/models/agenda_item.dart';
 import '../../qingsong/qingsong_providers.dart';
-import '../home_providers.dart';
+import '../../../domain/services/home_agenda.dart';
+import '../../../domain/services/qingsong_board_rules.dart';
+import '../../qingsong/qingsong_category_badge.dart';
 import 'add_agenda_sheet.dart';
 
-/// 首页「今日日程」区块（跟随选中日期）：展示本地新建 + 轻松日程同步过来的事项。
+final _minuteTick=StreamProvider.autoDispose<int>((ref)=>Stream.periodic(const Duration(minutes:1),(index)=>index));
+
 class AgendaSection extends ConsumerWidget {
   const AgendaSection({super.key});
 
@@ -45,34 +48,16 @@ class AgendaSection extends ConsumerWidget {
   }
 
   Future<void> _deleteItem(BuildContext context, WidgetRef ref, AgendaItem item) async {
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('删除日程'),
-        content: Text(
-          item.isFromQingsong
-              ? '确定在手机上隐藏「${item.title}」吗？（不会删除电脑轻松日程里的原卡片）'
-              : '确定删除「${item.title}」吗？',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(ctx).pop(true),
-            child: const Text('删除'),
-          ),
-        ],
-      ),
-    );
-    if (confirmed == true) {
-      await ref.read(agendaRepositoryProvider).delete(item.id);
-    }
+    final cache=await ref.read(qingsongNoticesProvider.future);
+    if(context.mounted)await confirmAgendaRemoval(context,ref,agendaNotice(item,cache));
   }
 
   void _showDetail(BuildContext context, WidgetRef ref, AgendaItem item) {
+    void edit(BuildContext ctx){Navigator.pop(ctx);showEditAgendaSheet(context,item,ref);}
+    final cached=ref.read(qingsongNoticesProvider).asData?.value;
+    final undated=cached?.any((n)=>n.id==item.remoteId && n.deadline==null)??false;
     showModalBottomSheet<void>(
+      isScrollControlled:true,
       context: context,
       backgroundColor: Colors.transparent,
       builder: (ctx) => Container(
@@ -81,7 +66,7 @@ class AgendaSection extends ConsumerWidget {
           borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
         ),
         padding: const EdgeInsets.fromLTRB(20, 14, 20, 28),
-        child: Column(
+        child: SingleChildScrollView(child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
@@ -96,15 +81,11 @@ class AgendaSection extends ConsumerWidget {
               ),
             ),
             const SizedBox(height: 14),
-            Row(
-              children: [
-                _CategoryTag(label: item.category),
-                const SizedBox(width: 8),
-                Text(
-                  '${item.date} ${item.timeLabel ?? '全天'}',
-                  style: const TextStyle(fontSize: 13, color: AppColors.textSecondary),
-                ),
-                const Spacer(),
+            Wrap(spacing:8,crossAxisAlignment:WrapCrossAlignment.center,children:[
+                AgendaCategoryBadge(category:item.category),
+                InkWell(onTap:()=>edit(ctx),child:Padding(padding:const EdgeInsets.symmetric(vertical:8),
+                  child:Text(undated?'无截止':'${item.date} ${item.timeLabel??'全天'}',style:const TextStyle(color:AppColors.primary)))),
+                TextButton.icon(onPressed:()=>edit(ctx),icon:const Icon(Icons.edit_outlined),label:const Text('编辑')),
                 if (item.isFromQingsong)
                   const _SourceBadge(label: '轻松日程')
                 else if (item.isLinked)
@@ -156,7 +137,7 @@ class AgendaSection extends ConsumerWidget {
                       _deleteItem(context, ref, item);
                     },
                     icon: const Icon(Icons.delete_outline, size: 18),
-                    label: Text(item.isFromQingsong ? '隐藏' : '删除'),
+                    label: const Text('删除'),
                   ),
                 ),
                 const SizedBox(width: 12),
@@ -176,7 +157,7 @@ class AgendaSection extends ConsumerWidget {
               ],
             ),
           ],
-        ),
+        )),
       ),
     );
   }
@@ -191,52 +172,28 @@ class AgendaSection extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final today = dk.dateOnly(ref.watch(todayProvider));
-    final selectedDate = dk.dateOnly(ref.watch(selectedDateProvider));
-    final selectedKey = dk.dateKey(selectedDate);
-    final items = ref.watch(agendaByDateProvider(selectedKey)).asData?.value ?? const <AgendaItem>[];
+    ref.watch(_minuteTick);
+    final now=ref.watch(nowProvider)();
+    final selectedDate=dk.dateOnly(ref.watch(selectedDateProvider));
+    final undated=ref.watch(qingsongNoticesProvider).asData?.value.where((n)=>n.deadline==null).map((n)=>n.id).toSet()??<String>{};
+    final home=selectHomeAgenda(ref.watch(allVisibleAgendaProvider).asData?.value??const [],undated:undated);
+    final items=home.items;
     final config = ref.watch(qingsongConfigProvider).asData?.value;
     final syncState = ref.watch(qingsongSyncProvider);
 
-    final isToday = dk.isSameDay(selectedDate, today);
-    final heading = isToday ? '今日日程' : '${selectedDate.month}月${selectedDate.day}日日程';
-    final pendingCount = items.where((i) => !i.isDone).length;
-
     return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
+      crossAxisAlignment:CrossAxisAlignment.start,
+      children:[
         Padding(
-          padding: const EdgeInsets.fromLTRB(18, 4, 16, 4),
-          child: Row(
-            children: [
-              Expanded(
-                child: Row(
-                  children: [
-                    Flexible(
-                      child: Text(
-                        heading,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          fontSize: 15,
-                          fontWeight: FontWeight.w600,
-                          color: AppColors.textPrimary,
-                        ),
-                      ),
-                    ),
-                    if (items.isNotEmpty) ...[
-                      const SizedBox(width: 6),
-                      Text(
-                        pendingCount == 0 ? '已全部完成' : '待办 $pendingCount/${items.length}',
-                        style: TextStyle(
-                          fontSize: 12,
-                          color: pendingCount == 0 ? AppColors.done : AppColors.textSecondary,
-                        ),
-                      ),
-                    ],
-                  ],
-                ),
-              ),
+          padding:const EdgeInsets.fromLTRB(18,4,16,4),
+          child:Wrap(alignment:WrapAlignment.spaceBetween,crossAxisAlignment:WrapCrossAlignment.center,
+          runSpacing:4,children:[
+            Row(mainAxisSize:MainAxisSize.min,children:[
+              const Text('即将截止',style:TextStyle(fontSize:15,fontWeight:FontWeight.w600,color:AppColors.textPrimary)),
+              const SizedBox(width:6),
+              Text('待办 ${home.total}',style:const TextStyle(fontSize:12,color:AppColors.textSecondary)),
+            ]),
+            Wrap(crossAxisAlignment:WrapCrossAlignment.center,children:[
               if (config != null && config.isConfigured)
                 Padding(
                   padding: const EdgeInsets.only(right: 4),
@@ -306,6 +263,7 @@ class AgendaSection extends ConsumerWidget {
                   ),
                 ),
               ),
+            ]),
             ],
           ),
         ),
@@ -314,7 +272,7 @@ class AgendaSection extends ConsumerWidget {
           child: items.isEmpty
               ? InkWell(
                   key: const ValueKey('agenda_empty_prompt'),
-                  onTap: () => showAddAgendaSheet(context, initialDate: selectedDate),
+                  onTap: home.allDone?()=>context.push(Routes.qingsongBoard): () => showAddAgendaSheet(context, initialDate: selectedDate),
                   child: Padding(
                     padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
                     child: Row(
@@ -327,7 +285,7 @@ class AgendaSection extends ConsumerWidget {
                         const SizedBox(width: 10),
                         Expanded(
                           child: Text(
-                            isToday ? '今天还没有日程，点这里记一条' : '这天还没有日程，点这里添加',
+                            home.allDone?'近期日程已全部完成，点此查看全部或添加':'还没有日程，点这里记一条',
                             style: const TextStyle(
                               fontSize: 14,
                               color: AppColors.textSecondary,
@@ -345,12 +303,13 @@ class AgendaSection extends ConsumerWidget {
                       if (i > 0)
                         const Divider(height: 1, thickness: 1, color: AppColors.divider),
                       _AgendaTile(
-                        item: items[i],
+                        item: items[i],now:now,undated:undated.contains(items[i].remoteId),
                         onToggle: () => _toggleDone(ref, items[i]),
                         onTap: () => _showDetail(context, ref, items[i]),
                         onLongPress: () => _deleteItem(context, ref, items[i]),
                       ),
                     ],
+                    if(home.remaining>0)TextButton(onPressed:()=>context.push(Routes.qingsongBoard),child:Text('还有 ${home.remaining} 条待办 · 查看全部 ›')),
                   ],
                 ),
         ),
@@ -361,19 +320,21 @@ class AgendaSection extends ConsumerWidget {
 
 class _AgendaTile extends StatelessWidget {
   const _AgendaTile({
-    required this.item,
+    required this.item,required this.now,required this.undated,
     required this.onToggle,
     required this.onTap,
     required this.onLongPress,
   });
 
-  final AgendaItem item;
+  final AgendaItem item;final DateTime now;final bool undated;
   final VoidCallback onToggle;
   final VoidCallback onTap;
   final VoidCallback onLongPress;
 
   @override
   Widget build(BuildContext context) {
+    final countdown=computeNoticeCountdown(undated?null:item.deadline,now);
+    final expired=countdown.urgency==CountdownUrgency.expired;
     return InkWell(
       key: ValueKey('agenda_tile_${item.id}'),
       onTap: onTap,
@@ -438,8 +399,9 @@ class _AgendaTile extends StatelessWidget {
                     runSpacing: 4,
                     crossAxisAlignment: WrapCrossAlignment.center,
                     children: [
-                      _TimeChip(label: item.timeLabel ?? '全天', hasTime: item.minutesOfDay != null),
-                      _CategoryTag(label: item.category),
+                      if(!undated)Text(homeDateLabel(item,now),style:const TextStyle(fontSize:13,fontWeight:FontWeight.w600)),
+                      _TimeChip(label:expired?'已逾期':countdown.text,expired:expired),
+                      AgendaCategoryBadge(category:item.category),
                       if (item.isFromQingsong)
                         _SourceBadge(
                           label: item.origin.isNotEmpty ? item.origin : '轻松日程',
@@ -463,17 +425,17 @@ class _AgendaTile extends StatelessWidget {
 }
 
 class _TimeChip extends StatelessWidget {
-  const _TimeChip({required this.label, required this.hasTime});
+  const _TimeChip({required this.label, required this.expired});
 
   final String label;
-  final bool hasTime;
+  final bool expired;
 
   @override
   Widget build(BuildContext context) {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
       decoration: BoxDecoration(
-        color: hasTime ? AppColors.primary.withValues(alpha: 0.12) : AppColors.inputFill,
+        color: expired ? const Color(0xFFFFE8E8) : AppColors.inputFill,
         borderRadius: BorderRadius.circular(6),
       ),
       child: Text(
@@ -481,32 +443,7 @@ class _TimeChip extends StatelessWidget {
         style: TextStyle(
           fontSize: 11.5,
           fontWeight: FontWeight.w600,
-          color: hasTime ? AppColors.primary : AppColors.textSecondary,
-        ),
-      ),
-    );
-  }
-}
-
-class _CategoryTag extends StatelessWidget {
-  const _CategoryTag({required this.label});
-
-  final String label;
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
-      decoration: BoxDecoration(
-        color: AppColors.habitCard.withValues(alpha: 0.16),
-        borderRadius: BorderRadius.circular(6),
-      ),
-      child: Text(
-        label,
-        style: const TextStyle(
-          fontSize: 11.5,
-          fontWeight: FontWeight.w500,
-          color: AppColors.habitCardShadow,
+          color: expired ? const Color(0xFFB91C1C) : AppColors.primary,
         ),
       ),
     );

@@ -1,6 +1,7 @@
 /// 轻松日程（qingsong-rili）通知卡片在 iBetter 里的镜像，对应 `/bridge/v1/notices`。
 /// 纯 Dart，不依赖 Flutter。
 library;
+import 'agenda_item.dart';
 
 class QingsongNotice {
   const QingsongNotice({
@@ -108,9 +109,9 @@ class QingsongNotice {
     return QingsongNotice(
       id: id,
       title: str('title').trim(),
-      summary: str('summary').trim(),
+      summary: str('note',str('summary')).trim(),
       detail: str('detail').trim(),
-      category: str('category', '其他'),
+      category: normalizeNoticeCategory(str('category')),
       deadline: deadline is String && deadline.trim().isNotEmpty ? deadline.trim() : null,
       status: str('status', 'new'),
       group: str('group'),

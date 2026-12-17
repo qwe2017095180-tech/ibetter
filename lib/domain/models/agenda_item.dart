@@ -12,7 +12,11 @@ enum AgendaSource {
 }
 
 /// 本地新建日程的默认分类。
-const String defaultAgendaCategory = '日程';
+const String defaultAgendaCategory = '其他';
+const kQingsongCategories = ['作业','通知','活动','比赛','志愿','兼职','其他'];
+
+String normalizeNoticeCategory(String raw) =>
+    kQingsongCategories.contains(raw) ? raw : defaultAgendaCategory;
 
 /// 标题最大长度。
 const int agendaTitleMaxLength = 40;
@@ -78,12 +82,13 @@ class AgendaItem {
   /// 本地新建时是否需要同步到轻松日程。
   final bool syncToRemote;
 
-  /// 完成状态改过、还没推给电脑。
+  /// 内容或完成状态改过、还没推给电脑。
   final bool dirty;
   final int createdAt;
   final int updatedAt;
 
   bool get isFromQingsong => source == AgendaSource.qingsong;
+  String get deadline => timeLabel == null ? date : '$date $timeLabel';
   bool get isLinked => remoteId != null;
   String? get timeLabel => minutesOfDay == null ? null : formatMinutesOfDay(minutesOfDay!);
 

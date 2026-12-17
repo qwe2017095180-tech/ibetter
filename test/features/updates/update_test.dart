@@ -263,9 +263,13 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('更多'), findsOneWidget);
+    await tester.scrollUntilVisible(find.byKey(const ValueKey('more_repo_row')), 250);
+    await tester.pumpAndSettle();
     expect(find.text('alice/ibetter'), findsOneWidget);
 
     // Tap manual update check -> update dialog pops up.
+    await tester.ensureVisible(find.byKey(const ValueKey('more_check_update_row')));
+    await tester.pumpAndSettle();
     await tester.tap(find.byKey(const ValueKey('more_check_update_row')));
     await tester.pumpAndSettle();
 
@@ -476,8 +480,12 @@ void main() {
     await tester.pumpAndSettle();
 
     // MorePage displays default mirror prefix instead of direct GitHub.
+    await tester.scrollUntilVisible(find.byKey(const ValueKey('more_mirror_row')), 250);
+    await tester.pumpAndSettle();
     expect(find.text('https://gh-proxy.com/'), findsOneWidget);
 
+    await tester.ensureVisible(find.byKey(const ValueKey('more_check_update_row')));
+    await tester.pumpAndSettle();
     await tester.tap(find.byKey(const ValueKey('more_check_update_row')));
     await tester.pumpAndSettle();
     expect(find.text('下载线路：gh-proxy.com'), findsOneWidget);

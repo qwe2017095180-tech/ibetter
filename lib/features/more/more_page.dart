@@ -40,16 +40,25 @@ class _MorePageState extends ConsumerState<MorePage> {
     }
   }
 
-  Future<void> _pair() async {
+  Future<void> _pair({bool scan=false}) async {
     if (_pairing) return;
     setState(() => _pairing = true);
     try {
       String? raw;
-      try {
-        raw = (await Clipboard.getData(Clipboard.kTextPlain))?.text;
-      } catch (_) {}
+      if (scan) {
+        raw = await ref.read(nativeBridgeProvider).scanQrCode();
+        if (raw == null) return;
+      } else {
+        try {
+          raw = (await Clipboard.getData(Clipboard.kTextPlain))?.text;
+        } catch (_) {}
+      }
       if (!mounted) return;
       var payload = parseQingsongPairingInput(raw ?? '');
+      if(scan && payload==null){
+        _showSnack('请扫描电脑端「连接轻松打卡」中的配对二维码');
+        return;
+      }
       if (payload == null) {
         raw = await _showTextPromptDialog(
           title: '粘贴配对口令',
@@ -71,10 +80,8 @@ class _MorePageState extends ConsumerState<MorePage> {
       await _requestNotifications();
       if (!mounted) return;
       final sync = ref.read(qingsongSyncProvider.notifier);
-      final test = await sync.testConnection();
-      if (!mounted) return;
-      final result = await sync.sync();
-      _showSnack(result.ok ? result.message : '已保存口令，${test.ok ? result.message : test.message}');
+      final result=await sync.sync();
+      _showSnack(result.ok?result.message:'配对已保存，${result.message}');
     } finally {
       if (mounted) setState(() => _pairing = false);
     }
@@ -305,7 +312,7 @@ class _MorePageState extends ConsumerState<MorePage> {
     if (syncState.syncing) return '正在与电脑同步…';
     if (syncState.lastError != null) return '上次失败：${syncState.lastError}';
     if (config.lastSyncAt == null) {
-      return config.isConfigured ? '尚未同步，点击立即同步' : '请粘贴配对口令或手动配置';
+      return config.isConfigured ? '尚未同步，点击立即同步' : '请扫码或粘贴口令配对';
     }
     final d = DateTime.fromMillisecondsSinceEpoch(config.lastSyncAt!);
     final hh = d.hour.toString().padLeft(2, '0');
@@ -400,6 +407,206 @@ class _MorePageState extends ConsumerState<MorePage> {
           ),
           const Padding(
             padding: EdgeInsets.fromLTRB(20, 12, 20, 4),
+            child: Text('轻松日程 · 连接与配对', style: TextStyle(fontSize: 13, color: AppColors.textSecondary)),
+          ),
+          SectionCard(
+            child: Column(
+              children: [
+
+ Padding(padding:const EdgeInsets.fromLTRB(16,14,16,4),child:Column(
+   crossAxisAlignment:CrossAxisAlignment.stretch,children:[
+     Text(qsConfig.isConfigured?'已配对 · ${qsConfig.lastTransport.isEmpty?'等待同步':qsConfig.lastTransport}':'未配对 · 请打开电脑上的「连接轻松打卡」',
+     style:const TextStyle(fontSize:14,fontWeight:FontWeight.w600)),
+     const SizedBox(height:10),
+     if(android)FilledButton.icon(onPressed:_pairing?null:()=>_pair(scan:true),
+       icon:const Icon(Icons.qr_code_scanner),label:Text(_pairing?'配对中…':'扫码配对')),
+     OutlinedButton.icon(onPressed:_pairing?null:()=>_pair(),icon:const Icon(Icons.link),label:const Text('粘贴口令配对')),
+   ],
+ )),
+                _MoreRow(
+                  key: const ValueKey('more_qingsong_board_row'),
+                  icon: Icons.event_note_outlined,
+                  title: '查看全部日程',
+                  onTap: () => context.push(Routes.qingsongBoard),
+                ),
+                const Divider(height: 1, thickness: 1, color: AppColors.divider),
+                _MoreRow(
+                  key: const ValueKey('more_qingsong_sync_row'),
+                  icon: Icons.sync,
+                  title: '立即同步',
+                  subtitle: _formatSyncSubtitle(qsConfig, qsSync),
+                  trailing: qsSync.syncing
+                      ? const SizedBox(
+                          width: 20,
+                          height: 20,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : null,
+                  onTap: qsSync.syncing ? null : _syncQingsongNow,
+                ),
+                const Divider(height: 1, thickness: 1, color: AppColors.divider),
+                _MoreRow(
+                  icon: Icons.auto_awesome,
+                  title: '让电脑现在整理',
+                  onTap: () async {
+                    final message = await ref
+                        .read(qingsongSyncProvider.notifier)
+                        .triggerRemoteOrganize();
+                    _showSnack(message);
+                  },
+                ),
+              ],
+            ),
+          ),
+          const Padding(
+            padding: EdgeInsets.fromLTRB(20, 12, 20, 4),
+            child: Text('推送与提醒', style: TextStyle(fontSize: 13, color: AppColors.textSecondary)),
+          ),
+          SectionCard(
+            child: Column(
+              children: [
+                toggle(
+                  '新日程与定时汇总弹窗',
+                  qsConfig.pushAlertEnabled,
+                  (c, v) => c.copyWith(pushAlertEnabled: v),
+                  permission: true,
+                ),
+                toggle(
+                  '截止前本地提醒',
+                  qsConfig.deadlineReminderEnabled,
+                  (c, v) => c.copyWith(deadlineReminderEnabled: v),
+                  subtitle: qsConfig.deadlineReminderMinutes
+                      .map((m) => _options[m] ?? '$m 分钟')
+                      .join('、'),
+                  onTap: () => _pickMinutes(qsConfig),
+                  permission: true,
+                ),
+                if (android) ...[
+                  toggle(
+                    '后台定时拉取（每 15 分钟）',
+                    qsConfig.backgroundSyncEnabled,
+                    (c, v) => c.copyWith(backgroundSyncEnabled: v),
+                    subtitle: '实际间隔由系统调度',
+                  ),
+                  toggle(
+                    '后台实时推送常驻（秒级送达）',
+                    qsConfig.realtimeForegroundService,
+                    (c, v) => c.copyWith(realtimeForegroundService: v),
+                    subtitle: '受系统运行时限和省电策略影响',
+                    permission: true,
+                  ),
+                  _MoreRow(
+                    icon: Icons.battery_charging_full,
+                    title: '电池优化白名单设置',
+                    onTap: () async {
+                      final bridge = ref.read(nativeBridgeProvider);
+                      if (await bridge.isIgnoringBatteryOptimizations()) {
+                        _showSnack('已加入电池优化白名单');
+                      } else if (!await bridge.openBatteryOptimizationSettings()) {
+                        _showSnack('请在系统电池设置中允许后台运行');
+                      }
+                    },
+                  ),
+                ],
+              ],
+            ),
+          ),
+          SectionCard(
+            child: Column(
+              children: [
+                _MoreRow(
+                  key: const ValueKey('qingsong_manual'),
+                  icon: Icons.tune,
+                  title: '高级连接',
+                  trailing: Icon(_manual ? Icons.expand_less : Icons.expand_more),
+                  onTap: () => setState(() => _manual = !_manual),
+                ),
+                if (_manual) ...[
+                toggle(
+                  '自动同步',
+                  qsConfig.autoSync,
+                  (c, v) => c.copyWith(autoSync: v),
+                  subtitle: '启动和修改日程时与电脑同步',
+                  key: const ValueKey('more_qingsong_autosync_row'),
+                ),
+                _MoreRow(
+                  key: const ValueKey('more_qingsong_test_row'),
+                  icon: Icons.wifi_tethering_outlined,
+                  title: '测试连接',
+                  trailing: _testingQingsong
+                      ? const SizedBox(
+                          width: 20,
+                          height: 20,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : Text(
+                          qsConfig.isConfigured ? '检测' : '未配对',
+                          style: TextStyle(
+                            color: qsConfig.isConfigured ? AppColors.primary : AppColors.textHint,
+                            fontSize: 14,
+                          ),
+                        ),
+                  onTap: _testingQingsong ? null : _testQingsongConnection,
+                ),
+                const Divider(height: 1, thickness: 1, color: AppColors.divider),
+                  Wrap(
+                    spacing: 6,
+                    children: [
+                      for (final mode in modes.entries)
+                        ChoiceChip(
+                          label: Text(mode.value),
+                          selected: mode.key == qsConfig.connectionMode,
+                          onSelected: (_) => settings.change(
+                            (c) => c.copyWith(connectionMode: mode.key, lastTransport: ''),
+                          ),
+                        ),
+                    ],
+                  ),
+                  _MoreRow(
+                    key: const ValueKey('more_qingsong_address_row'),
+                    icon: Icons.computer_outlined,
+                    title: '电脑地址',
+                    subtitle: qsConfig.address.isEmpty
+                        ? '未配置，如 192.168.1.8:7790'
+                        : qsConfig.address,
+                    onTap: () => _editQingsongAddressDialog(qsConfig.address),
+                  ),
+                  const Divider(height: 1, thickness: 1, color: AppColors.divider),
+                  _MoreRow(
+                    key: const ValueKey('more_qingsong_token_row'),
+                    icon: Icons.vpn_key_outlined,
+                    title: '配对码',
+                    subtitle: qsConfig.token.isEmpty ? '未配置，在电脑配对页查看' : qsConfig.token,
+                    onTap: () => _editQingsongTokenDialog(qsConfig.token),
+                  ),
+                  const Divider(height: 1, thickness: 1, color: AppColors.divider),
+                  _MoreRow(
+                    icon: Icons.cloud_outlined,
+                    title: '中继服务器地址',
+                    subtitle: qsConfig.relayUrl,
+                    onTap: () => _editRelay(qsConfig, false),
+                  ),
+                  _MoreRow(
+                    icon: Icons.lock_outline,
+                    title: '跨网密钥',
+                    subtitle: qsConfig.hasRelayConfig ? '已配置' : '未配置',
+                    onTap: () => _editRelay(qsConfig, true),
+                  ),
+
+ if(qsConfig.isConfigured)_MoreRow(icon:Icons.link_off,title:'解除配对',onTap:()async{
+   final ok=await showDialog<bool>(context:context,builder:(ctx)=>AlertDialog(
+     title:const Text('解除配对？'),content:const Text('将停止同步和后台推送，手机上的日程会保留。'),
+     actions:[TextButton(onPressed:()=>Navigator.pop(ctx),child:const Text('取消')),
+       FilledButton(onPressed:()=>Navigator.pop(ctx,true),child:const Text('解除配对'))],
+   ));
+   if(ok==true && mounted)await settings.clearConnection();
+ }),
+                ],
+              ],
+            ),
+          ),
+          const Padding(
+            padding: EdgeInsets.fromLTRB(20, 12, 20, 4),
             child: Text('应用更新', style: TextStyle(fontSize: 13, color: AppColors.textSecondary)),
           ),
           SectionCard(
@@ -449,182 +656,6 @@ class _MorePageState extends ConsumerState<MorePage> {
                   subtitle: config.mirrorPrefix.isEmpty ? '直连 GitHub' : config.mirrorPrefix,
                   onTap: () => _editMirrorDialog(config.mirrorPrefix),
                 ),
-              ],
-            ),
-          ),
-          const Padding(
-            padding: EdgeInsets.fromLTRB(20, 12, 20, 4),
-            child: Text('轻松日程同步', style: TextStyle(fontSize: 13, color: AppColors.textSecondary)),
-          ),
-          SectionCard(
-            child: Column(
-              children: [
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 14, 16, 4),
-                  child: SizedBox(
-                    width: double.infinity,
-                    child: FilledButton.icon(
-                      onPressed: _pairing ? null : _pair,
-                      icon: const Icon(Icons.link),
-                      label: Text(_pairing ? '正在配对并同步…' : '粘贴配对口令一键配对'),
-                    ),
-                  ),
-                ),
-                _MoreRow(
-                  key: const ValueKey('more_qingsong_board_row'),
-                  icon: Icons.event_note_outlined,
-                  title: '查看全部日程',
-                  subtitle: qsConfig.lastTransport.isEmpty ? '未连接' : qsConfig.lastTransport,
-                  onTap: () => context.push(Routes.qingsongBoard),
-                ),
-                const Divider(height: 1, thickness: 1, color: AppColors.divider),
-                _MoreRow(
-                  key: const ValueKey('more_qingsong_test_row'),
-                  icon: Icons.wifi_tethering_outlined,
-                  title: '测试连接',
-                  trailing: _testingQingsong
-                      ? const SizedBox(
-                          width: 20,
-                          height: 20,
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        )
-                      : Text(
-                          qsConfig.isConfigured ? '检测' : '未配对',
-                          style: TextStyle(
-                            color: qsConfig.isConfigured ? AppColors.primary : AppColors.textHint,
-                            fontSize: 14,
-                          ),
-                        ),
-                  onTap: _testingQingsong ? null : _testQingsongConnection,
-                ),
-                const Divider(height: 1, thickness: 1, color: AppColors.divider),
-                _MoreRow(
-                  key: const ValueKey('more_qingsong_sync_row'),
-                  icon: Icons.sync,
-                  title: '立即同步',
-                  subtitle: _formatSyncSubtitle(qsConfig, qsSync),
-                  trailing: qsSync.syncing
-                      ? const SizedBox(
-                          width: 20,
-                          height: 20,
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        )
-                      : null,
-                  onTap: qsSync.syncing ? null : _syncQingsongNow,
-                ),
-                const Divider(height: 1, thickness: 1, color: AppColors.divider),
-                _MoreRow(
-                  icon: Icons.auto_awesome,
-                  title: '让电脑现在整理',
-                  onTap: () async {
-                    final message = await ref
-                        .read(qingsongSyncProvider.notifier)
-                        .triggerRemoteOrganize();
-                    _showSnack(message);
-                  },
-                ),
-                toggle(
-                  '自动同步',
-                  qsConfig.autoSync,
-                  (c, v) => c.copyWith(autoSync: v),
-                  subtitle: '启动和修改日程时与电脑同步',
-                  key: const ValueKey('more_qingsong_autosync_row'),
-                ),
-                toggle(
-                  '新日程与定时汇总弹窗',
-                  qsConfig.pushAlertEnabled,
-                  (c, v) => c.copyWith(pushAlertEnabled: v),
-                  permission: true,
-                ),
-                toggle(
-                  '截止前本地提醒',
-                  qsConfig.deadlineReminderEnabled,
-                  (c, v) => c.copyWith(deadlineReminderEnabled: v),
-                  subtitle: qsConfig.deadlineReminderMinutes
-                      .map((m) => _options[m] ?? '$m 分钟')
-                      .join('、'),
-                  onTap: () => _pickMinutes(qsConfig),
-                  permission: true,
-                ),
-                if (android) ...[
-                  toggle(
-                    '后台定时拉取（每 15 分钟）',
-                    qsConfig.backgroundSyncEnabled,
-                    (c, v) => c.copyWith(backgroundSyncEnabled: v),
-                    subtitle: '实际间隔由系统调度',
-                  ),
-                  toggle(
-                    '后台实时推送常驻（秒级送达）',
-                    qsConfig.realtimeForegroundService,
-                    (c, v) => c.copyWith(realtimeForegroundService: v),
-                    subtitle: '受系统运行时限和省电策略影响',
-                    permission: true,
-                  ),
-                  _MoreRow(
-                    icon: Icons.battery_charging_full,
-                    title: '电池优化白名单设置',
-                    onTap: () async {
-                      final bridge = ref.read(nativeBridgeProvider);
-                      if (await bridge.isIgnoringBatteryOptimizations()) {
-                        _showSnack('已加入电池优化白名单');
-                      } else if (!await bridge.openBatteryOptimizationSettings()) {
-                        _showSnack('请在系统电池设置中允许后台运行');
-                      }
-                    },
-                  ),
-                ],
-                _MoreRow(
-                  key: const ValueKey('qingsong_manual'),
-                  icon: Icons.tune,
-                  title: '手动配置连接',
-                  trailing: Icon(_manual ? Icons.expand_less : Icons.expand_more),
-                  onTap: () => setState(() => _manual = !_manual),
-                ),
-                if (_manual) ...[
-                  Wrap(
-                    spacing: 6,
-                    children: [
-                      for (final mode in modes.entries)
-                        ChoiceChip(
-                          label: Text(mode.value),
-                          selected: mode.key == qsConfig.connectionMode,
-                          onSelected: (_) => settings.change(
-                            (c) => c.copyWith(connectionMode: mode.key, lastTransport: ''),
-                          ),
-                        ),
-                    ],
-                  ),
-                  _MoreRow(
-                    key: const ValueKey('more_qingsong_address_row'),
-                    icon: Icons.computer_outlined,
-                    title: '电脑地址',
-                    subtitle: qsConfig.address.isEmpty
-                        ? '未配置，如 192.168.1.8:7790'
-                        : qsConfig.address,
-                    onTap: () => _editQingsongAddressDialog(qsConfig.address),
-                  ),
-                  const Divider(height: 1, thickness: 1, color: AppColors.divider),
-                  _MoreRow(
-                    key: const ValueKey('more_qingsong_token_row'),
-                    icon: Icons.vpn_key_outlined,
-                    title: '配对码',
-                    subtitle: qsConfig.token.isEmpty ? '未配置，在电脑配对页查看' : qsConfig.token,
-                    onTap: () => _editQingsongTokenDialog(qsConfig.token),
-                  ),
-                  const Divider(height: 1, thickness: 1, color: AppColors.divider),
-                  _MoreRow(
-                    icon: Icons.cloud_outlined,
-                    title: '中继服务器地址',
-                    subtitle: qsConfig.relayUrl,
-                    onTap: () => _editRelay(qsConfig, false),
-                  ),
-                  _MoreRow(
-                    icon: Icons.lock_outline,
-                    title: '跨网密钥',
-                    subtitle: qsConfig.hasRelayConfig ? '已配置' : '未配置',
-                    onTap: () => _editRelay(qsConfig, true),
-                  ),
-                ],
               ],
             ),
           ),

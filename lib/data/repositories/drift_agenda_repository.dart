@@ -13,7 +13,7 @@ AgendaItem _agendaFromRow(AgendaRow r) => AgendaItem(
       minutesOfDay: r.minutesOfDay,
       title: r.title,
       note: r.note,
-      category: r.category,
+      category: normalizeNoticeCategory(r.category),
       origin: r.origin,
       isDone: r.isDone,
       source: r.source == 1 ? AgendaSource.qingsong : AgendaSource.local,
@@ -75,7 +75,7 @@ class DriftAgendaRepository implements AgendaRepository {
           minutesOfDay: Value(d.minutesOfDay),
           title: title.length > agendaTitleMaxLength ? title.substring(0, agendaTitleMaxLength) : title,
           note: Value(d.note.trim()),
-          category: Value(d.category),
+          category: Value(normalizeNoticeCategory(d.category)),
           source: const Value(0),
           clientId: newAgendaClientId(),
           syncToRemote: Value(d.syncToRemote),
@@ -85,15 +85,35 @@ class DriftAgendaRepository implements AgendaRepository {
   }
 
   @override
-  Future<void> setDone(int id, bool done) async {
+  Future<void> updateContent(int id, {required String title, required String date, int? minutesOfDay, required String note, required String category}) async {
+    if(title.trim().isEmpty) throw ArgumentError('标题不能为空');
+    await _db.transaction(() async {
+      final item=await getById(id);
+      if(item==null) return;
+      await (_db.update(_t)..where((t)=>t.id.equals(id))).write(AgendaItemsCompanion(
+        title:Value(title.trim()),date:Value(date),minutesOfDay:Value(minutesOfDay),
+        category:Value(normalizeNoticeCategory(category)),note:Value(note.trim()),
+        dirty:Value(item.isLinked),updatedAt:Value(max(_clock(),item.updatedAt+1)),
+      ));
+    });
+  }
+
+  @override
+  Future<void> markSynced(int id,{required int expectedUpdatedAt}) async {
+    await (_db.update(_t)..where((t)=>t.id.equals(id)&t.updatedAt.equals(expectedUpdatedAt)))
+      .write(const AgendaItemsCompanion(dirty:Value(false)));
+  }
+
+  @override
+  Future<void> setDone(int id, bool done) => _db.transaction(() async {
     final item = await getById(id);
     if (item == null || item.isDone == done) return;
     await (_db.update(_t)..where((t) => t.id.equals(id))).write(AgendaItemsCompanion(
       isDone: Value(done),
-      dirty: Value(item.remoteId != null),
-      updatedAt: Value(_clock()),
+      dirty: Value(item.isLinked),
+      updatedAt: Value(max(_clock(),item.updatedAt+1)),
     ));
-  }
+  });
 
   @override
   Future<void> delete(int id) async {
@@ -116,22 +136,25 @@ class DriftAgendaRepository implements AgendaRepository {
       .toList();
 
   @override
-  Future<List<AgendaItem>> pendingStatusChanges() async => (await (_db.select(_t)
+  Future<List<AgendaItem>> pendingStatusChanges() => pendingDirtyItems();
+
+  @override
+  Future<List<AgendaItem>> pendingDirtyItems() async => (await (_db.select(_t)
             ..where((t) => t.dirty.equals(true) & t.remoteId.isNotNull()))
           .get())
       .map(_agendaFromRow)
       .toList();
 
   @override
-  Future<void> markUploaded(int id, String remoteId) async {
+  Future<void> markUploaded(int id, String remoteId,{int? expectedUpdatedAt}) async {
     await _db.transaction(() async {
       // 极端情况下远端 id 已被另一条本地记录占用（例如重复拉取），先让出唯一约束
       await (_db.update(_t)..where((t) => t.remoteId.equals(remoteId) & t.id.equals(id).not()))
           .write(const AgendaItemsCompanion(remoteId: Value(null)));
       await (_db.update(_t)..where((t) => t.id.equals(id)))
-          .write(AgendaItemsCompanion(remoteId: Value(remoteId), updatedAt: Value(_clock())));
+          .write(AgendaItemsCompanion(remoteId: Value(remoteId)));
       // v2 creates default to todo. Keep pre-completed uploads dirty until acknowledged.
-      await (_db.update(_t)..where((t) => t.id.equals(id) & t.isDone.equals(true)))
+      await (_db.update(_t)..where((t) => t.id.equals(id) & (t.isDone.equals(true) | (expectedUpdatedAt==null ? const Constant(false) : t.updatedAt.equals(expectedUpdatedAt).not()))))
           .write(const AgendaItemsCompanion(dirty: Value(true)));
     });
   }
@@ -148,10 +171,10 @@ class DriftAgendaRepository implements AgendaRepository {
     final now = _clock();
     await _db.transaction(() async {
       if (plan.deletes.isNotEmpty) {
-        await (_db.delete(_t)..where((t) => t.id.isIn(plan.deletes))).go();
+        await (_db.delete(_t)..where((t) => t.id.isIn(plan.deletes) & t.dirty.equals(false))).go();
       }
       for (final id in plan.detaches) {
-        await (_db.update(_t)..where((t) => t.id.equals(id))).write(AgendaItemsCompanion(
+        await (_db.update(_t)..where((t) => t.id.equals(id) & t.dirty.equals(false))).write(AgendaItemsCompanion(
           remoteId: const Value(null),
           syncToRemote: const Value(false),
           dirty: const Value(false),
@@ -160,7 +183,7 @@ class DriftAgendaRepository implements AgendaRepository {
       }
       for (final u in plan.updates) {
         final c = u.content;
-        await (_db.update(_t)..where((t) => t.id.equals(u.id))).write(AgendaItemsCompanion(
+        await (_db.update(_t)..where((t) => t.id.equals(u.id) & t.dirty.equals(false))).write(AgendaItemsCompanion(
           remoteId: u.remoteId == null ? const Value.absent() : Value(u.remoteId),
           date: c == null ? const Value.absent() : Value(c.date),
           minutesOfDay: c == null ? const Value.absent() : Value(c.minutesOfDay),
