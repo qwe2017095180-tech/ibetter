@@ -158,7 +158,7 @@ class QingsongConfig {
           ? json['deadlineReminderEnabled'] as bool
           : true,
       deadlineReminderMinutes: minutes is List
-          ? minutes.whereType<int>().where((m) => m > 0 && m <= 1440).toSet().toList()
+          ? minutes.whereType<int>().where((m) => m > 0 && m <= 10080).toSet().toList()
           : const [1440, 120, 30],
       pushAlertEnabled: json['pushAlertEnabled'] is bool ? json['pushAlertEnabled'] as bool : true,
       backgroundSyncEnabled: json['backgroundSyncEnabled'] is bool

@@ -29,6 +29,7 @@ void main() {
         calendarDoneTheme: CalendarDoneTheme.goldStar,
         weekStartsOnMonday: true,
         soundEnabled: false,
+        showAgendaNoteOnHome: true,
         achievementDisplayStyle: CelebrationStyle.banner,
         perfectDayDisplayStyle: CelebrationStyle.banner,
         reportDisplayStyle: CelebrationStyle.banner,
@@ -54,6 +55,7 @@ void main() {
       expect(roundTrip.calendarDoneTheme, CalendarDoneTheme.goldStar);
       expect(roundTrip.weekStartsOnMonday, isTrue);
       expect(roundTrip.soundEnabled, isFalse);
+      expect(roundTrip.showAgendaNoteOnHome, isTrue);
       expect(roundTrip.achievementDisplayStyle, CelebrationStyle.banner);
       expect(roundTrip.perfectDayDisplayStyle, CelebrationStyle.banner);
       expect(roundTrip.reportDisplayStyle, CelebrationStyle.banner);

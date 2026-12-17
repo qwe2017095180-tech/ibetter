@@ -90,6 +90,7 @@ class AppPrefs {
     this.calendarDoneTheme = CalendarDoneTheme.green,
     this.weekStartsOnMonday = false,
     this.soundEnabled = true,
+    this.showAgendaNoteOnHome = false,
     this.achievementDisplayStyle = CelebrationStyle.card,
     this.perfectDayDisplayStyle = CelebrationStyle.card,
     this.reportDisplayStyle = CelebrationStyle.card,
@@ -124,6 +125,7 @@ class AppPrefs {
   final CalendarDoneTheme calendarDoneTheme;
   final bool weekStartsOnMonday;
   final bool soundEnabled;
+  final bool showAgendaNoteOnHome;
 
   // Display styles
   final CelebrationStyle achievementDisplayStyle;
@@ -165,6 +167,7 @@ class AppPrefs {
     CalendarDoneTheme? calendarDoneTheme,
     bool? weekStartsOnMonday,
     bool? soundEnabled,
+    bool? showAgendaNoteOnHome,
     CelebrationStyle? achievementDisplayStyle,
     CelebrationStyle? perfectDayDisplayStyle,
     CelebrationStyle? reportDisplayStyle,
@@ -193,6 +196,7 @@ class AppPrefs {
         calendarDoneTheme: calendarDoneTheme ?? this.calendarDoneTheme,
         weekStartsOnMonday: weekStartsOnMonday ?? this.weekStartsOnMonday,
         soundEnabled: soundEnabled ?? this.soundEnabled,
+        showAgendaNoteOnHome: showAgendaNoteOnHome ?? this.showAgendaNoteOnHome,
         achievementDisplayStyle:
             achievementDisplayStyle ?? this.achievementDisplayStyle,
         perfectDayDisplayStyle:
@@ -223,6 +227,7 @@ class AppPrefs {
         'calendarDoneTheme': calendarDoneTheme.name,
         'weekStartsOnMonday': weekStartsOnMonday,
         'soundEnabled': soundEnabled,
+        'showAgendaNoteOnHome': showAgendaNoteOnHome,
         'achievementDisplayStyle': achievementDisplayStyle.name,
         'perfectDayDisplayStyle': perfectDayDisplayStyle.name,
         'reportDisplayStyle': reportDisplayStyle.name,
@@ -268,6 +273,7 @@ class AppPrefs {
           json['calendarDoneTheme'], CalendarDoneTheme.green),
       weekStartsOnMonday: json['weekStartsOnMonday'] as bool? ?? false,
       soundEnabled: json['soundEnabled'] as bool? ?? true,
+      showAgendaNoteOnHome: json['showAgendaNoteOnHome'] as bool? ?? false,
       achievementDisplayStyle: _enumByName(CelebrationStyle.values,
           json['achievementDisplayStyle'], CelebrationStyle.card),
       perfectDayDisplayStyle: _enumByName(CelebrationStyle.values,

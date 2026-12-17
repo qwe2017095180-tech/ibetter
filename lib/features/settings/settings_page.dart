@@ -433,6 +433,20 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
               ),
               const _HairlineDivider(),
               _SettingsRow(
+                key: const ValueKey('settings_home_agenda_note_row'),
+                title: '首页待办显示备注',
+                trailing: Switch(
+                  value: prefs.showAgendaNoteOnHome,
+                  onChanged: (v) => ref
+                      .read(appPrefsProvider.notifier)
+                      .setShowAgendaNoteOnHome(v),
+                ),
+                onTap: () => ref
+                    .read(appPrefsProvider.notifier)
+                    .setShowAgendaNoteOnHome(!prefs.showAgendaNoteOnHome),
+              ),
+              const _HairlineDivider(),
+              _SettingsRow(
                 key: const ValueKey('settings_achievement_style_row'),
                 title: '成就显示样式',
                 valueText: prefs.achievementDisplayStyle.label,

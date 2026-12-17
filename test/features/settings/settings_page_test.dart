@@ -204,6 +204,11 @@ void main() {
     expect((await prefsStore.load()).soundEnabled, isTrue);
     expect(spyBridge.playedSounds, [AppSound.checkIn]);
 
+    // Home agenda note defaults to hidden and toggles on in settings.
+    expect((await prefsStore.load()).showAgendaNoteOnHome, isFalse);
+    await scrollToAndTap(tester, find.byKey(const ValueKey('settings_home_agenda_note_row')));
+    expect((await prefsStore.load()).showAgendaNoteOnHome, isTrue);
+
     // Achievement banner style.
     await scrollToAndTap(tester, find.byKey(const ValueKey('achievement_style_banner')));
     expect((await prefsStore.load()).achievementDisplayStyle, CelebrationStyle.banner);

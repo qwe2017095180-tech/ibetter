@@ -30,7 +30,19 @@ class MorePage extends ConsumerStatefulWidget {
 class _MorePageState extends ConsumerState<MorePage> {
   bool _manual = false;
   bool _pairing = false;
-  static const _options = {15: '15 分钟', 30: '30 分钟', 60: '1 小时', 120: '2 小时', 1440: '1 天'};
+  static const _options = {
+    15: '15 分钟',
+    30: '30 分钟',
+    60: '1 小时',
+    120: '2 小时',
+    1440: '1 天',
+    2880: '2 天',
+    4320: '3 天',
+    5760: '4 天',
+    7200: '5 天',
+    8640: '6 天',
+    10080: '7 天',
+  };
 
   Future<void> _requestNotifications() async {
     try {
@@ -90,11 +102,18 @@ class _MorePageState extends ConsumerState<MorePage> {
   Future<void> _editRelay(QingsongConfig c, bool secret) async {
     final saved = await _showTextPromptDialog(
       title: secret ? '跨网密钥' : '中继服务器地址',
-      description: secret ? '填写电脑提供的 32 位密钥，区分大小写。' : '请使用与电脑端相同的中继服务器。',
+      description: secret ? '填写电脑提供的 32 位密钥，区分大小写。' : '请使用与电脑端相同的中继服务器；如遇 429 限流可切换备用线路。',
       initialValue: secret ? c.relaySecret : c.relayUrl,
-      hintText: secret ? '32 位密钥' : defaultRelayUrl,
+      hintText: secret ? '32 位密钥' : 'https://ntfy.tedomum.fr',
       private: secret,
       clearLabel: secret ? '清除' : null,
+      presets: secret
+          ? const []
+          : const [
+              (label: 'ntfy.tedomum.fr（推荐）', value: 'https://ntfy.tedomum.fr'),
+              (label: 'ntfy.envs.net（备用）', value: 'https://ntfy.envs.net'),
+              (label: 'ntfy.sh（官方）', value: 'https://ntfy.sh'),
+            ],
     );
     if (!mounted || saved == null) return;
     if (secret ? saved.isNotEmpty && !validRelaySecret(saved) : normalizeRelayUrl(saved) == null) {
@@ -476,7 +495,7 @@ class _MorePageState extends ConsumerState<MorePage> {
                   qsConfig.deadlineReminderEnabled,
                   (c, v) => c.copyWith(deadlineReminderEnabled: v),
                   subtitle: qsConfig.deadlineReminderMinutes
-                      .map((m) => _options[m] ?? '$m 分钟')
+                      .map((m) => _options[m] ?? (m % 1440 == 0 ? '${m ~/ 1440} 天' : '$m 分钟'))
                       .join('、'),
                   onTap: () => _pickMinutes(qsConfig),
                   permission: true,

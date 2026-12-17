@@ -180,6 +180,7 @@ class AgendaSection extends ConsumerWidget {
     final items=home.items;
     final config = ref.watch(qingsongConfigProvider).asData?.value;
     final syncState = ref.watch(qingsongSyncProvider);
+    final prefs = ref.watch(appPrefsProvider).asData?.value ?? const AppPrefs();
 
     return Column(
       crossAxisAlignment:CrossAxisAlignment.start,
@@ -304,12 +305,12 @@ class AgendaSection extends ConsumerWidget {
                         const Divider(height: 1, thickness: 1, color: AppColors.divider),
                       _AgendaTile(
                         item: items[i],now:now,undated:undated.contains(items[i].remoteId),
+                        showNote: prefs.showAgendaNoteOnHome,
                         onToggle: () => _toggleDone(ref, items[i]),
                         onTap: () => _showDetail(context, ref, items[i]),
                         onLongPress: () => _deleteItem(context, ref, items[i]),
                       ),
                     ],
-                    if(home.remaining>0)TextButton(onPressed:()=>context.push(Routes.qingsongBoard),child:Text('还有 ${home.remaining} 条待办 · 查看全部 ›')),
                   ],
                 ),
         ),
@@ -321,12 +322,14 @@ class AgendaSection extends ConsumerWidget {
 class _AgendaTile extends StatelessWidget {
   const _AgendaTile({
     required this.item,required this.now,required this.undated,
+    required this.showNote,
     required this.onToggle,
     required this.onTap,
     required this.onLongPress,
   });
 
   final AgendaItem item;final DateTime now;final bool undated;
+  final bool showNote;
   final VoidCallback onToggle;
   final VoidCallback onTap;
   final VoidCallback onLongPress;
@@ -384,7 +387,7 @@ class _AgendaTile extends StatelessWidget {
                       decoration: item.isDone ? TextDecoration.lineThrough : null,
                     ),
                   ),
-                  if (item.note.isNotEmpty) ...[
+                  if (showNote && item.note.isNotEmpty) ...[
                     const SizedBox(height: 2),
                     Text(
                       item.note,

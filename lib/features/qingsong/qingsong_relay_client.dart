@@ -97,7 +97,7 @@ class QingsongRelayClient implements QingsongRelayExtensions {
   QingsongRelayClient({
     required this.secret,
     String relayUrl = defaultRelayUrl,
-    this.timeout = const Duration(seconds: 8),
+    this.timeout = const Duration(seconds: 15),
     HttpClient Function()? httpClientFactory,
   }) : _url = normalizeRelayUrl(relayUrl) ?? (throw const QingsongException('中继服务器地址无效')),
        _factory = httpClientFactory ?? HttpClient.new;
@@ -124,6 +124,12 @@ class QingsongRelayClient implements QingsongRelayExtensions {
   }
 
   void _check(HttpClientResponse response) {
+    if (response.statusCode == 429) {
+      throw const QingsongException(
+        '中继服务器限流（HTTP 429），请在电脑端「设置 → 手机互联与推送」切换备用中继后重新扫码',
+        statusCode: 429,
+      );
+    }
     if (response.statusCode ~/ 100 != 2) {
       throw QingsongException(
         '中继服务器错误（HTTP ${response.statusCode}）',
@@ -202,7 +208,7 @@ class QingsongRelayClient implements QingsongRelayExtensions {
   @override
   Future<QingsongPing> ping() async {
     try {
-      final data = await _request('ping', 'pong', {'client': 'ibetter', 'version': '1.7.2'});
+      final data = await _request('ping', 'pong', {'client': 'ibetter', 'version': '1.7.4'});
       return QingsongPing(version: data['version']?.toString() ?? '?', protocol: 2);
     } on TimeoutException {
       await _offline();
@@ -212,7 +218,9 @@ class QingsongRelayClient implements QingsongRelayExtensions {
 
   Future<RelaySnapshot> _offline() async {
     final snapshot = await fetchMailboxSnapshots();
-    if (!snapshot.hasSnapshot) throw const QingsongException('电脑未响应，近 12 小时没有可用的加密快照');
+    if (!snapshot.hasSnapshot) {
+      throw const QingsongException('电脑未响应或中继受限，请确认电脑端已连接（若报 429 请切换备用中继后重扫）');
+    }
     lastTransport = mailboxTransport;
     return snapshot;
   }

@@ -134,6 +134,11 @@ class AppPrefsNotifier extends AsyncNotifier<AppPrefs> {
     await _commit(current.copyWith(soundEnabled: enabled));
   }
 
+  Future<void> setShowAgendaNoteOnHome(bool show) async {
+    final current = state.asData?.value ?? const AppPrefs();
+    await _commit(current.copyWith(showAgendaNoteOnHome: show));
+  }
+
   Future<void> setAchievementDisplayStyle(CelebrationStyle style) async {
     final current = state.asData?.value ?? const AppPrefs();
     await _commit(current.copyWith(achievementDisplayStyle: style));

@@ -6,6 +6,7 @@ import 'package:go_router/go_router.dart';
 import 'package:ibetter/app/router.dart';
 import 'package:ibetter/app/theme/app_theme.dart';
 import 'package:ibetter/core/db/app_database.dart';
+import 'package:ibetter/core/prefs/app_prefs.dart';
 import 'package:ibetter/core/providers.dart';
 import 'package:ibetter/data/repositories/drift_agenda_repository.dart';
 import 'package:ibetter/domain/models/agenda_item.dart';
@@ -110,6 +111,7 @@ void main() {
   Widget buildApp({
     QingsongConfig config = const QingsongConfig(),
     QingsongApi? api,
+    AppPrefs prefs = const AppPrefs(),
   }) {
     final router = GoRouter(
       initialLocation: '/',
@@ -124,6 +126,7 @@ void main() {
     return ProviderScope(
       overrides: [
         databaseProvider.overrideWithValue(db),
+        appPrefsStoreProvider.overrideWithValue(MemoryAppPrefsStore(prefs)),
         notificationServiceProvider.overrideWithValue(NoopNotificationService()),
         todayProvider.overrideWithValue(fixedToday),
         nowProvider.overrideWithValue(() => DateTime(2026, 11, 25, 10, 0)),
@@ -163,15 +166,17 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('交高数作业'), findsOneWidget);
-    expect(find.text('课前交到讲台'), findsOneWidget);
+    // Home card hides gray note summary by default; detail sheet still shows full note.
+    expect(find.text('课前交到讲台'), findsNothing);
     expect(find.text('待办 1'), findsOneWidget);
 
     final saved = await tester.runAsync(() => agendaRepo.watchByDate('2026-11-25').first);
     final id = saved!.single.id;
 
-    // Open detail sheet, edit title and category, and verify persistence.
+    // Open detail sheet, verify note is visible there, then edit title and category.
     await tester.tap(find.byKey(ValueKey('agenda_tile_$id')));
     await tester.pumpAndSettle();
+    expect(find.text('课前交到讲台'), findsOneWidget);
     await tester.tap(find.text('编辑'));
     await tester.pumpAndSettle();
     await tester.enterText(find.byKey(const ValueKey('agenda_title_input')), '交线代作业');
@@ -247,7 +252,8 @@ void main() {
     expect(find.text('明天社团面试'), findsOneWidget);
     expect(find.text('后天作业提交'), findsOneWidget);
     expect(find.text('下周报告'), findsNothing);
-    expect(find.text('还有 1 条待办 · 查看全部 ›'), findsOneWidget);
+    expect(find.text('还有 1 条待办 · 查看全部 ›'), findsNothing);
+    expect(find.text('晚上 7 点教学楼 302'), findsNothing);
     expect(find.text('今天 19:00'), findsOneWidget);
     expect(find.text('设计学院通知群'), findsOneWidget);
 
@@ -266,6 +272,28 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('home_all_agenda_button')));
     await tester.pumpAndSettle();
     expect(find.text('BOARD_ROUTE'), findsOneWidget);
+
+    await disposeTree(tester);
+  });
+
+  testWidgets('shows home agenda note when showAgendaNoteOnHome preference is enabled', (
+    tester,
+  ) async {
+    await tester.runAsync(() async {
+      await agendaRepo.create(
+        const AgendaDraft(
+          date: '2026-11-25',
+          title: '提交实验报告',
+          note: '带纸质版到 302 教室',
+        ),
+      );
+    });
+
+    await tester.pumpWidget(buildApp(prefs: const AppPrefs(showAgendaNoteOnHome: true)));
+    await tester.pumpAndSettle();
+
+    expect(find.text('提交实验报告'), findsOneWidget);
+    expect(find.text('带纸质版到 302 教室'), findsOneWidget);
 
     await disposeTree(tester);
   });

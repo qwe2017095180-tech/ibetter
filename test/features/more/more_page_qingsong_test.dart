@@ -237,4 +237,56 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump(Duration.zero);
   });
+
+  testWidgets('supports 1 to 7 day deadline reminder selections and persists through JSON', (
+    tester,
+  ) async {
+    final db = AppDatabase(NativeDatabase.memory());
+    addTearDown(db.close);
+    final store = InMemoryQingsongConfigStore();
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          databaseProvider.overrideWithValue(db),
+          notificationServiceProvider.overrideWithValue(NoopNotificationService()),
+          qingsongConfigStoreProvider.overrideWithValue(store),
+          qingsongNoticeCacheStoreProvider.overrideWithValue(MemoryQingsongNoticeCacheStore()),
+          qingsongApiFactoryProvider.overrideWithValue((_, _) => _FakeApi()),
+        ],
+        child: MaterialApp(theme: AppTheme.light(), home: const MorePage()),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final row = find.text('截止前本地提醒');
+    await tester.scrollUntilVisible(row, 200);
+    await tester.ensureVisible(row);
+    await tester.pumpAndSettle();
+    await tester.tap(row);
+    await tester.pumpAndSettle();
+
+    final dialogScroll = find.descendant(
+      of: find.byType(AlertDialog),
+      matching: find.byType(Scrollable),
+    );
+    await tester.scrollUntilVisible(find.text('3 天'), 100, scrollable: dialogScroll);
+    await tester.tap(find.text('3 天'));
+    await tester.pumpAndSettle();
+
+    await tester.scrollUntilVisible(find.text('7 天'), 100, scrollable: dialogScroll);
+    await tester.tap(find.text('7 天'));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('保存'));
+    await tester.pumpAndSettle();
+
+    final saved = await store.load();
+    expect(saved.deadlineReminderMinutes, [30, 120, 1440, 4320, 10080]);
+    final reloaded = QingsongConfig.fromJson(saved.toJson());
+    expect(reloaded.deadlineReminderMinutes, [30, 120, 1440, 4320, 10080]);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(Duration.zero);
+  });
 }
