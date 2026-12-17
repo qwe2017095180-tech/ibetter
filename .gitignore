@@ -48,3 +48,9 @@ app.*.map.json
 .widget_preview/
 android/build/
 generated_images/
+
+# Android release signing credentials (never commit)
+android/key.properties
+*.jks
+*.keystore
+*.p12
