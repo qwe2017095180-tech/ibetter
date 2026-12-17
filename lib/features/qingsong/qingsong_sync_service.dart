@@ -6,9 +6,14 @@ import '../../domain/models/qingsong_notice.dart';
 import '../../domain/services/agenda_sync_rules.dart';
 import 'qingsong_client.dart';
 import 'qingsong_notice_cache.dart';
+import 'qingsong_relay_client.dart';
 
 class SyncResult {
   const SyncResult({
+    this.fromOfflineMailbox = false,
+    this.pushAlerts = const [],
+    this.lastEventId = '',
+    this.serverTime = 0,
     this.uploaded = 0,
     this.statusPushed = 0,
     this.inserted = 0,
@@ -18,6 +23,10 @@ class SyncResult {
     this.fetchedNotices = const [],
   });
 
+  final bool fromOfflineMailbox;
+  final List<QingsongPushAlert> pushAlerts;
+  final String lastEventId;
+  final int serverTime;
   final int uploaded;
   final int statusPushed;
   final int inserted;
@@ -43,17 +52,70 @@ class SyncResult {
 }
 
 class QingsongSyncService {
-  const QingsongSyncService({
-    required this.api,
-    required this.repository,
-    this.noticeCacheStore,
-  });
+  const QingsongSyncService({required this.api, required this.repository, this.noticeCacheStore});
 
   final QingsongApi api;
   final AgendaRepository repository;
   final QingsongNoticeCacheStore? noticeCacheStore;
 
-  Future<SyncResult> sync() async {
+  Future<SyncResult> sync({int lastSnapshotAt = 0}) async {
+    final client = api;
+    if (client is QingsongRelayExtensions) {
+      final uploads = await repository.pendingUploads();
+      final changes = await repository.pendingStatusChanges();
+      final snapshot = await client.syncAll(
+        createItems: uploads,
+        statusChanges: [
+          for (final item in changes) (id: item.remoteId!, status: item.isDone ? 'done' : 'todo'),
+        ],
+      );
+      if (snapshot.fromOfflineMailbox && snapshot.serverTime < lastSnapshotAt) {
+        throw const QingsongException('电脑离线，信箱快照早于本机日程，已保留本机数据');
+      }
+      final warnings = [...snapshot.warnings];
+      var uploaded = 0;
+      var pushed = 0;
+      if (!snapshot.fromOfflineMailbox) {
+        for (final item in uploads) {
+          final id = snapshot.createdMap[item.clientId];
+          if (id == null) {
+            warnings.add('「${item.title}」没能同步到电脑');
+            continue;
+          }
+          await repository.markUploaded(item.id, id);
+          uploaded++;
+          // A new item's remote id is only available after sync_response.
+          if (item.isDone) {
+            try {
+              await client.setStatus(id, done: true);
+              await repository.markStatusPushed(item.id, pushedDone: true);
+            } on QingsongException {
+              warnings.add('「${item.title}」完成状态待重试');
+            }
+          }
+        }
+        for (final item in changes) {
+          if (snapshot.warnings.isNotEmpty &&
+              !snapshot.notices.any((n) => n.id == item.remoteId && n.isDone == item.isDone)) {
+            continue;
+          }
+          await repository.markStatusPushed(item.id, pushedDone: item.isDone);
+          pushed++;
+        }
+      }
+      final completed = {
+        for (final item in uploads)
+          if (item.isDone) snapshot.createdMap[item.clientId],
+      };
+      return merge(
+        snapshot,
+        uploaded: uploaded,
+        pushed: pushed,
+        warnings: warnings,
+        completed: completed,
+      );
+    }
+
     final warnings = <String>[];
 
     // 1. 上行新建
@@ -73,6 +135,7 @@ class QingsongSyncService {
         if (item.isDone) {
           try {
             await api.setStatus(remoteId, done: true);
+            await repository.markStatusPushed(item.id, pushedDone: true);
           } on QingsongException catch (e) {
             warnings.add('「${item.title}」完成状态未同步：${e.message}');
             await repository.setDone(item.id, false);
@@ -101,15 +164,46 @@ class QingsongSyncService {
 
     // 3. 下行合并
     final notices = await api.fetchNotices();
-    if (noticeCacheStore != null) {
-      await noticeCacheStore!.save(notices);
-    }
-    final plan = planRemoteMerge(await repository.getAll(), notices);
+    return merge(
+      RelaySnapshot(notices: notices),
+      uploaded: uploaded,
+      pushed: statusPushed,
+      warnings: warnings,
+    );
+  }
+
+  Future<SyncResult> merge(
+    RelaySnapshot snapshot, {
+    int uploaded = 0,
+    int pushed = 0,
+    List<String> warnings = const [],
+    Set<String?> completed = const {},
+  }) async {
+    final local = await repository.getAll();
+    final dirty = {
+      for (final item in local)
+        if (item.dirty) item.remoteId: item.isDone,
+    };
+    final notices = [
+      for (final n in snapshot.notices)
+        if (dirty.containsKey(n.id))
+          n.copyWith(status: dirty[n.id]! ? 'done' : 'todo')
+        else if (completed.contains(n.id))
+          n.copyWith(status: 'done')
+        else
+          n,
+    ];
+    final plan = planRemoteMerge(local, notices);
     await repository.applyMergePlan(plan);
 
+    await noticeCacheStore?.save(notices);
     return SyncResult(
+      fromOfflineMailbox: snapshot.fromOfflineMailbox,
+      pushAlerts: snapshot.pushAlerts,
+      lastEventId: snapshot.lastEventId,
+      serverTime: snapshot.serverTime,
       uploaded: uploaded,
-      statusPushed: statusPushed,
+      statusPushed: pushed,
       inserted: plan.inserts.length,
       updated: plan.updates.length,
       removed: plan.deletes.length,

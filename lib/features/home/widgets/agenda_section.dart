@@ -31,7 +31,13 @@ class AgendaSection extends ConsumerWidget {
       );
       unawaited(HapticFeedback.lightImpact());
     }
+    final context = ref.context;
     await ref.read(agendaRepositoryProvider).setDone(item.id, !item.isDone);
+    if (!context.mounted) return;
+    if (item.remoteId != null) {
+      await ref.read(qingsongNoticesProvider.notifier).reflectCompletion(item.remoteId!, !item.isDone);
+    }
+    if (!context.mounted) return;
     final config = ref.read(qingsongConfigProvider).asData?.value;
     if (item.isLinked && config != null && config.isConfigured) {
       unawaited(ref.read(qingsongSyncProvider.notifier).sync(silent: true));

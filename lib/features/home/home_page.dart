@@ -58,10 +58,13 @@ class _HomePageState extends ConsumerState<HomePage> {
     }
   }
 
-  void _runSilentSync() {
+  Future<void> _runSilentSync() async {
     if (_initialSynced || !mounted) return;
     _initialSynced = true;
-    unawaited(ref.read(qingsongSyncProvider.notifier).sync(silent: true));
+    final config = await ref.read(qingsongConfigProvider.future);
+    // The app restores the native mailbox first for a relay connection.
+    if (!mounted || config.useRelay) return;
+    await ref.read(qingsongSyncProvider.notifier).sync(silent: true);
   }
 
   void _syncHomeWidgetIfNeeded(

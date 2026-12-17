@@ -130,6 +130,9 @@ class DriftAgendaRepository implements AgendaRepository {
           .write(const AgendaItemsCompanion(remoteId: Value(null)));
       await (_db.update(_t)..where((t) => t.id.equals(id)))
           .write(AgendaItemsCompanion(remoteId: Value(remoteId), updatedAt: Value(_clock())));
+      // v2 creates default to todo. Keep pre-completed uploads dirty until acknowledged.
+      await (_db.update(_t)..where((t) => t.id.equals(id) & t.isDone.equals(true)))
+          .write(const AgendaItemsCompanion(dirty: Value(true)));
     });
   }
 

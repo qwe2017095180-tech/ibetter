@@ -12,6 +12,8 @@ import 'package:ibetter/data/repositories/drift_repositories.dart';
 import 'package:ibetter/domain/models/habit.dart';
 import 'package:ibetter/domain/models/reminder.dart';
 import 'package:ibetter/features/me/edit_profile_sheet.dart';
+import 'package:ibetter/features/qingsong/qingsong_config.dart';
+import 'package:ibetter/features/qingsong/qingsong_providers.dart';
 import 'package:ibetter/features/reminders/notification_service.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -57,6 +59,7 @@ void main() {
         ProviderScope(
           overrides: [
             databaseProvider.overrideWithValue(db),
+            qingsongConfigStoreProvider.overrideWithValue(InMemoryQingsongConfigStore()),
             todayProvider.overrideWithValue(fixedToday),
             notificationServiceProvider.overrideWithValue(spyNotif),
             appPrefsStoreProvider.overrideWithValue(MemoryAppPrefsStore()),
@@ -267,6 +270,9 @@ void main() {
       await tester.tap(find.byIcon(Icons.more_horiz));
       await tester.pumpAndSettle();
       expect(find.text('更多'), findsOneWidget);
+      await tester.scrollUntilVisible(find.text('粘贴配对口令一键配对'),200,
+        scrollable:find.byType(Scrollable).first);
+      expect(find.text('粘贴配对口令一键配对'),findsOneWidget);
 
       await disposeTree(tester);
     });

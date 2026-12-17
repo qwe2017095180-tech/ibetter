@@ -33,6 +33,12 @@ class ScheduledCall {
 }
 
 class FakeNotificationSchedulerAdapter implements NotificationSchedulerAdapter {
+  final shown = <PendingNotificationRequest>[];
+  @override
+  Future<void> show({required int id, required String title, required String body,required NotificationDetails notificationDetails,String? payload}) async {
+    shown.add(PendingNotificationRequest(id,title,body,payload));
+  }
+
   bool initialized = false;
   InitializationSettings? lastInitSettings;
   final List<AndroidNotificationChannel> createdChannels = [];
@@ -252,9 +258,10 @@ void main() {
       expect(adapter.lastInitSettings?.iOS?.requestSoundPermission, isFalse);
       expect(adapter.androidPermissionCalls, 0);
       expect(adapter.darwinPermissionCalls, 0);
-      expect(adapter.createdChannels, hasLength(1));
-      expect(adapter.createdChannels.single.id, 'habit_reminders');
-      expect(adapter.createdChannels.single.name, '打卡提醒');
+      expect(adapter.createdChannels, hasLength(2));
+      expect(adapter.createdChannels.last.id,qingsongAgendaChannelId);
+      expect(adapter.createdChannels.first.id, 'habit_reminders');
+      expect(adapter.createdChannels.first.name, '打卡提醒');
     });
 
     test('inactive habit cancels existing notifications and schedules nothing', () async {

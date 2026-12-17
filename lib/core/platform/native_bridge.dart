@@ -1,3 +1,6 @@
+import 'dart:convert';
+import 'dart:io' show Platform;
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -21,6 +24,44 @@ class NativeBridge {
   static const _channel = MethodChannel('com.ibetter.clone.ibetter/native_bridge');
 
   bool get _isAndroid => !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
+
+  Future<T?> _invoke<T>(String method, [Map<String, dynamic>? arguments]) async {
+    if (!_isAndroid || !Platform.isAndroid) return null;
+    try {
+      return await _channel.invokeMethod<T>(method, arguments);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> configureQingsongBackground(Map<String, dynamic> settings) async {
+    await _invoke<void>('configureQingsongBackground', settings);
+  }
+
+  Future<void> triggerQingsongBackgroundPoll() async {
+    await _invoke<void>('triggerQingsongBackgroundPoll');
+  }
+
+  Future<Map<String, dynamic>?> readBackgroundNoticesCache() async {
+    try {
+      final raw = await _invoke<String>('readBackgroundNoticesCache');
+      return raw == null ? null : jsonDecode(raw) as Map<String, dynamic>;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<bool> claimQingsongPush(String id, String secret) async =>
+      await _invoke<bool>('claimQingsongPush', {'id': id, 'relaySecret': secret}) ?? true;
+
+  Future<bool> isIgnoringBatteryOptimizations() async =>
+      await _invoke<bool>('isIgnoringBatteryOptimizations') ?? false;
+  Future<bool> openBatteryOptimizationSettings() async =>
+      await _invoke<bool>('openBatteryOptimizationSettings') ?? false;
+  Future<bool> consumeQingsongTab() async => await _invoke<bool>('consumeQingsongTab') ?? false;
+  Future<void> refreshQingsongWidget() async {
+    await _invoke<void>('refreshQingsongWidget');
+  }
 
   /// Whether the current runtime supports picking custom photos directly from a gallery.
   bool get supportsGalleryPicker => _isAndroid;

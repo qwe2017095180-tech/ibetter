@@ -88,7 +88,13 @@ class _QingsongBoardPageState extends ConsumerState<QingsongBoardPage> {
     final dt = DateTime.fromMillisecondsSinceEpoch(config.lastSyncAt!);
     final hh = dt.hour.toString().padLeft(2, '0');
     final mm = dt.minute.toString().padLeft(2, '0');
-    return '同步于 ${dt.month}月${dt.day}日 $hh:$mm';
+    final source = switch (config.lastTransport) {
+      '跨网加密通道' => '跨网',
+      '局域网直连' => '局域网',
+      '离线加密信箱' => '信箱',
+      _ => '',
+    };
+    return '$source同步于 ${dt.month}月${dt.day}日 $hh:$mm';
   }
 
   Future<void> _openDetailSheet(QingsongNotice notice, DateTime now) async {
@@ -246,6 +252,12 @@ class _QingsongBoardPageState extends ConsumerState<QingsongBoardPage> {
             _BoardHeader(
               caption: _syncCaption(config, activeCount),
               syncing: syncState.syncing,
+              onOrganize: config?.useRelay == true ? () async {
+                final message = await ref.read(qingsongSyncProvider.notifier).triggerRemoteOrganize();
+                if (context.mounted) {
+                  ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
+                }
+              } : null,
               onBack: () => Navigator.of(context).maybePop(),
               onSync: syncState.syncing ? null : _syncNow,
               onAdd: () => showAddAgendaSheet(context, initialDate: today),
@@ -349,6 +361,7 @@ class _BoardHeader extends StatelessWidget {
     required this.caption,
     required this.syncing,
     required this.onBack,
+    this.onOrganize,
     required this.onSync,
     required this.onAdd,
   });
@@ -356,6 +369,7 @@ class _BoardHeader extends StatelessWidget {
   final String caption;
   final bool syncing;
   final VoidCallback onBack;
+  final VoidCallback? onOrganize;
   final VoidCallback? onSync;
   final VoidCallback onAdd;
 
@@ -371,7 +385,13 @@ class _BoardHeader extends StatelessWidget {
             onPressed: onBack,
           ),
           const SizedBox(width: 8),
-          Container(
+          if (onOrganize != null)
+            IconButton(
+              tooltip: '远程整理',
+              onPressed: onOrganize,
+              icon: const Icon(Icons.auto_awesome, size: 19),
+            )
+          else Container(
             width: 34,
             height: 34,
             decoration: BoxDecoration(

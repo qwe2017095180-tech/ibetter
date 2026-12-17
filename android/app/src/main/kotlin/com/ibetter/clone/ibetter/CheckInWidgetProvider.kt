@@ -43,6 +43,10 @@ class CheckInWidgetProvider : AppWidgetProvider() {
                 .putInt(KEY_TOTAL, totalCount)
                 .apply()
 
+            refresh(context)
+        }
+
+        fun refresh(context: Context) {
             val manager = AppWidgetManager.getInstance(context)
             val component = ComponentName(context, CheckInWidgetProvider::class.java)
             val ids = manager.getAppWidgetIds(component)

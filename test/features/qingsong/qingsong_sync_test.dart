@@ -4,12 +4,55 @@ import 'dart:io';
 import 'package:drift/drift.dart' show driftRuntimeOptions;
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:ibetter/core/platform/native_bridge.dart';
+import 'package:ibetter/core/providers.dart';
+import 'package:ibetter/features/qingsong/qingsong_config.dart';
+import 'package:ibetter/features/qingsong/qingsong_providers.dart';
+import 'package:ibetter/features/qingsong/qingsong_relay_client.dart';
+import 'package:ibetter/features/qingsong/qingsong_notice_cache.dart';
+import 'package:ibetter/features/reminders/notification_service.dart';
 import 'package:ibetter/core/db/app_database.dart';
 import 'package:ibetter/data/repositories/drift_agenda_repository.dart';
 import 'package:ibetter/domain/models/agenda_item.dart';
 import 'package:ibetter/domain/models/qingsong_notice.dart';
 import 'package:ibetter/features/qingsong/qingsong_client.dart';
 import 'package:ibetter/features/qingsong/qingsong_sync_service.dart';
+
+class _CacheBridge extends NativeBridge {
+  @override
+  Future<Map<String, dynamic>?> readBackgroundNoticesCache() async => {
+    'updatedAt': 101,
+    'lastEventId': 'native',
+    'notifiedPushIds': ['already'],
+    'notices': [
+      {'id': 'x', 'title': '后台日程', 'deadline': '2026-12-20'},
+    ],
+  };
+}
+
+class _Notifications extends NoopNotificationService {
+  final alerts = <String>[];
+  final planned = <String>[];
+  @override
+  Future<void> syncQingsongDeadlines(
+    List<QingsongNotice> notices, {
+    required bool enabled,
+    required List<int> reminderMinutes,
+  }) async {
+    planned.addAll(notices.map((n) => n.id));
+  }
+
+  @override
+  Future<void> showQingsongPushNotification({
+    required int id,
+    required String title,
+    required String body,
+    String? payload,
+  }) async {
+    alerts.add(title);
+  }
+}
 
 class _FakeQingsongApi implements QingsongApi {
   final List<QingsongNotice> remoteNotices = [];
@@ -28,15 +71,17 @@ class _FakeQingsongApi implements QingsongApi {
     for (final it in items) {
       final id = 'qs-${++_seq}';
       map[it.clientId] = id;
-      remoteNotices.add(QingsongNotice(
-        id: id,
-        title: it.title,
-        summary: it.note,
-        deadline: it.timeLabel != null ? '${it.date} ${it.timeLabel}' : it.date,
-        status: 'todo',
-        group: 'iBetter',
-        externalId: it.clientId,
-      ));
+      remoteNotices.add(
+        QingsongNotice(
+          id: id,
+          title: it.title,
+          summary: it.note,
+          deadline: it.timeLabel != null ? '${it.date} ${it.timeLabel}' : it.date,
+          status: 'todo',
+          group: 'iBetter',
+          externalId: it.clientId,
+        ),
+      );
     }
     return map;
   }
@@ -94,25 +139,73 @@ void main() {
 
     tearDown(() => db.close());
 
+    test('merges native snapshots and deduplicates foreground alerts', () async {
+      const config = QingsongConfig(relaySecret: 'QingsongTestVectorSecret20261217');
+      final notifications = _Notifications();
+      final cache = MemoryQingsongNoticeCacheStore();
+      final container = ProviderContainer(
+        overrides: [
+          databaseProvider.overrideWithValue(db),
+          nativeBridgeProvider.overrideWithValue(_CacheBridge()),
+          notificationServiceProvider.overrideWithValue(notifications),
+          qingsongConfigStoreProvider.overrideWithValue(InMemoryQingsongConfigStore(config)),
+          qingsongNoticeCacheStoreProvider.overrideWithValue(cache),
+        ],
+      );
+      addTearDown(container.dispose);
+      final controller = container.read(qingsongSyncProvider.notifier);
+      await controller.importBackground();
+      expect((await repo.getAll()).single.title, '后台日程');
+      expect((await container.read(qingsongNoticesProvider.future)).single.id, 'x');
+      expect(notifications.planned, ['x']);
+      const snapshot = RelaySnapshot(
+        notices: [QingsongNotice(id: 'x', title: '最新日程', deadline: '2026-12-20')],
+        serverTime: 102,
+        lastEventId: 'new',
+        pushAlerts: [
+          QingsongPushAlert('already', '已通知', '', null),
+          QingsongPushAlert('next', '汇总', '', 'x'),
+        ],
+      );
+      await controller.receive(snapshot, config);
+      await controller.receive(snapshot, config);
+      await controller.importBackground();
+      expect(notifications.alerts, ['汇总']);
+      expect((await cache.load()).single.title, '最新日程');
+      expect((await repo.getAll()).single.title, '最新日程');
+      final saved = await container.read(qingsongConfigProvider.future);
+      expect(saved.lastRelayEventId, 'new');
+      expect(saved.notifiedPushIds, containsAll(['already', 'next']));
+      await container
+          .read(qingsongConfigProvider.notifier)
+          .change((c) => c.copyWith(connectionMode: 'lan'));
+      await controller.receive(const RelaySnapshot(notices: [], serverTime: 103), config);
+      expect((await repo.getAll()).single.title, '最新日程');
+    });
+
     test('pushes new local item, pulls remote notice, and syncs status bidirectionally', () async {
       // Seed one remote notice on PC and one local agenda on phone.
-      api.remoteNotices.add(const QingsongNotice(
-        id: 'pc-1',
-        title: '交设计表达作业',
-        summary: 'A3 五视图',
-        category: '作业',
-        deadline: '2026-11-25 16:00',
-        status: 'new',
-        group: '设计班群',
-      ));
+      api.remoteNotices.add(
+        const QingsongNotice(
+          id: 'pc-1',
+          title: '交设计表达作业',
+          summary: 'A3 五视图',
+          category: '作业',
+          deadline: '2026-11-25 16:00',
+          status: 'new',
+          group: '设计班群',
+        ),
+      );
 
-      final localId = await repo.create(const AgendaDraft(
-        date: '2026-11-25',
-        minutesOfDay: 18 * 60 + 30,
-        title: '去图书馆还书',
-        note: '三本专业书',
-        syncToRemote: true,
-      ));
+      final localId = await repo.create(
+        const AgendaDraft(
+          date: '2026-11-25',
+          minutesOfDay: 18 * 60 + 30,
+          title: '去图书馆还书',
+          note: '三本专业书',
+          syncToRemote: true,
+        ),
+      );
 
       // First sync: uploads local item + pulls pc-1.
       final r1 = await service.sync();
@@ -166,10 +259,14 @@ void main() {
         return;
       }
       final bodyText = await utf8.decoder.bind(req).join();
-      final body = bodyText.isEmpty ? <String, dynamic>{} : jsonDecode(bodyText) as Map<String, dynamic>;
+      final body = bodyText.isEmpty
+          ? <String, dynamic>{}
+          : jsonDecode(bodyText) as Map<String, dynamic>;
 
       if (req.uri.path == '/bridge/v1/ping') {
-        req.response.write(jsonEncode({'ok': true, 'app': 'qingsong-rili', 'version': '1.1.1', 'protocol': 1}));
+        req.response.write(
+          jsonEncode({'ok': true, 'app': 'qingsong-rili', 'version': '1.1.1', 'protocol': 1}),
+        );
       } else if (req.uri.path == '/bridge/v1/notices' && req.method == 'GET') {
         req.response.write(jsonEncode({'ok': true, 'notices': stored}));
       } else if (req.uri.path == '/bridge/v1/notices' && req.method == 'POST') {
@@ -191,7 +288,10 @@ void main() {
 
     final baseUri = Uri.parse('http://127.0.0.1:${server.port}');
     final badClient = QingsongClient(baseUri: baseUri, token: 'WRONG');
-    expect(() => badClient.ping(), throwsA(isA<QingsongException>().having((e) => e.statusCode, 'status', 401)));
+    expect(
+      () => badClient.ping(),
+      throwsA(isA<QingsongException>().having((e) => e.statusCode, 'status', 401)),
+    );
 
     final client = QingsongClient(baseUri: baseUri, token: 'abcd2345'); // lowercase auto-uppercased
     final ping = await client.ping();

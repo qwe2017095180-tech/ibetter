@@ -206,7 +206,7 @@ MergePlan planRemoteMerge(List<AgendaItem> local, List<QingsongNotice> notices) 
   }
 
   for (final l in local) {
-    if (l.remoteId == null || remoteIds.contains(l.remoteId)) continue;
+    if (l.dirty || l.remoteId == null || remoteIds.contains(l.remoteId)) continue;
     if (touched.contains(l.id)) continue;
     if (l.source == AgendaSource.qingsong) {
       // 电脑上已删除（或归档超过 7 天被清理）：未完成的删掉，已完成的留作记录

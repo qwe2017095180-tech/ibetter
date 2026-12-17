@@ -6,8 +6,26 @@ import 'package:timezone/timezone.dart' as tz;
 
 import '../../domain/date_key.dart';
 import '../../domain/models/habit.dart';
+import '../../domain/models/qingsong_notice.dart';
 import '../../domain/models/reminder.dart';
+import '../../domain/services/qingsong_board_rules.dart';
 import 'notification_service.dart';
+
+const qingsongAgendaChannelId = 'qingsong_agenda_reminders';
+const _agendaName = '日程与截止提醒';
+const _agendaDetails = NotificationDetails(
+  android: AndroidNotificationDetails(
+    qingsongAgendaChannelId,
+    _agendaName,
+    importance: Importance.high,
+    priority: Priority.high,
+  ),
+  iOS: DarwinNotificationDetails(),
+  macOS: DarwinNotificationDetails(),
+);
+
+int agendaNotificationHash(String key) =>
+    key.codeUnits.fold<int>(0, (v, c) => (v * 31 + c) & 0x7fffffff);
 
 const String habitRemindersChannelId = 'habit_reminders';
 const String habitRemindersChannelName = '打卡提醒';
@@ -37,12 +55,7 @@ const int maxSafeHabitId = 21474835;
 /// - `weekdayIdx`: `0..6` (`0` = Sunday .. `6` = Saturday), or `7` for a single daily repeat.
 int notificationId(int habitId, int reminderIndex, int weekdayIdx) {
   RangeError.checkValueInInterval(habitId, 0, maxSafeHabitId, 'habitId');
-  RangeError.checkValueInInterval(
-    reminderIndex,
-    0,
-    maxRemindersPerHabit - 1,
-    'reminderIndex',
-  );
+  RangeError.checkValueInInterval(reminderIndex, 0, maxRemindersPerHabit - 1, 'reminderIndex');
   RangeError.checkValueInInterval(weekdayIdx, 0, dailyWeekdayIdx, 'weekdayIdx');
   return habitId * 100 + reminderIndex * 8 + weekdayIdx;
 }
@@ -57,42 +70,19 @@ String habitPayload(int habitId) => '$habitPayloadPrefix$habitId';
 /// daily occurrence (today if still in the future, otherwise tomorrow).
 /// When [weekdayIdx] is `0..6` (`0` = Sunday .. `6` = Saturday), returns the
 /// next occurrence on that weekday (wrapping to next week when needed).
-tz.TZDateTime nextInstance(
-  tz.TZDateTime now,
-  int minutesOfDay, [
-  int? weekdayIdx,
-]) {
+tz.TZDateTime nextInstance(tz.TZDateTime now, int minutesOfDay, [int? weekdayIdx]) {
   RangeError.checkValueInInterval(minutesOfDay, 0, 1439, 'minutesOfDay');
   if (weekdayIdx != null) {
-    RangeError.checkValueInInterval(
-      weekdayIdx,
-      0,
-      dailyWeekdayIdx,
-      'weekdayIdx',
-    );
+    RangeError.checkValueInInterval(weekdayIdx, 0, dailyWeekdayIdx, 'weekdayIdx');
   }
 
   final hour = minutesOfDay ~/ 60;
   final minute = minutesOfDay % 60;
 
   if (weekdayIdx == null || weekdayIdx == dailyWeekdayIdx) {
-    var scheduled = tz.TZDateTime(
-      now.location,
-      now.year,
-      now.month,
-      now.day,
-      hour,
-      minute,
-    );
+    var scheduled = tz.TZDateTime(now.location, now.year, now.month, now.day, hour, minute);
     if (!scheduled.isAfter(now)) {
-      scheduled = tz.TZDateTime(
-        now.location,
-        now.year,
-        now.month,
-        now.day + 1,
-        hour,
-        minute,
-      );
+      scheduled = tz.TZDateTime(now.location, now.year, now.month, now.day + 1, hour, minute);
     }
     return scheduled;
   }
@@ -146,6 +136,13 @@ abstract class NotificationSchedulerAdapter {
     String? payload,
   });
 
+  Future<void> show({
+    required int id,
+    required String title,
+    required String body,
+    required NotificationDetails notificationDetails,
+    String? payload,
+  });
   Future<void> cancel({required int id});
 
   Future<List<PendingNotificationRequest>> pendingNotificationRequests();
@@ -154,7 +151,7 @@ abstract class NotificationSchedulerAdapter {
 /// Default [NotificationSchedulerAdapter] backed by [FlutterLocalNotificationsPlugin].
 class FlutterLocalNotificationsAdapter implements NotificationSchedulerAdapter {
   FlutterLocalNotificationsAdapter([FlutterLocalNotificationsPlugin? plugin])
-      : _plugin = plugin ?? FlutterLocalNotificationsPlugin();
+    : _plugin = plugin ?? FlutterLocalNotificationsPlugin();
 
   final FlutterLocalNotificationsPlugin _plugin;
 
@@ -165,16 +162,14 @@ class FlutterLocalNotificationsAdapter implements NotificationSchedulerAdapter {
   @override
   Future<void> createAndroidChannel(AndroidNotificationChannel channel) async {
     await _plugin
-        .resolvePlatformSpecificImplementation<
-            AndroidFlutterLocalNotificationsPlugin>()
+        .resolvePlatformSpecificImplementation<AndroidFlutterLocalNotificationsPlugin>()
         ?.createNotificationChannel(channel);
   }
 
   @override
   Future<bool> requestAndroidNotificationsPermission() async {
     final granted = await _plugin
-        .resolvePlatformSpecificImplementation<
-            AndroidFlutterLocalNotificationsPlugin>()
+        .resolvePlatformSpecificImplementation<AndroidFlutterLocalNotificationsPlugin>()
         ?.requestNotificationsPermission();
     return granted ?? false;
   }
@@ -187,15 +182,13 @@ class FlutterLocalNotificationsAdapter implements NotificationSchedulerAdapter {
   }) async {
     if (defaultTargetPlatform == TargetPlatform.iOS) {
       final granted = await _plugin
-          .resolvePlatformSpecificImplementation<
-              IOSFlutterLocalNotificationsPlugin>()
+          .resolvePlatformSpecificImplementation<IOSFlutterLocalNotificationsPlugin>()
           ?.requestPermissions(alert: alert, badge: badge, sound: sound);
       return granted ?? false;
     }
     if (defaultTargetPlatform == TargetPlatform.macOS) {
       final granted = await _plugin
-          .resolvePlatformSpecificImplementation<
-              MacOSFlutterLocalNotificationsPlugin>()
+          .resolvePlatformSpecificImplementation<MacOSFlutterLocalNotificationsPlugin>()
           ?.requestPermissions(alert: alert, badge: badge, sound: sound);
       return granted ?? false;
     }
@@ -212,17 +205,31 @@ class FlutterLocalNotificationsAdapter implements NotificationSchedulerAdapter {
     required AndroidScheduleMode androidScheduleMode,
     DateTimeComponents? matchDateTimeComponents,
     String? payload,
-  }) =>
-      _plugin.zonedSchedule(
-        id: id,
-        title: title,
-        body: body,
-        scheduledDate: scheduledDate,
-        notificationDetails: notificationDetails,
-        androidScheduleMode: androidScheduleMode,
-        matchDateTimeComponents: matchDateTimeComponents,
-        payload: payload,
-      );
+  }) => _plugin.zonedSchedule(
+    id: id,
+    title: title,
+    body: body,
+    scheduledDate: scheduledDate,
+    notificationDetails: notificationDetails,
+    androidScheduleMode: androidScheduleMode,
+    matchDateTimeComponents: matchDateTimeComponents,
+    payload: payload,
+  );
+
+  @override
+  Future<void> show({
+    required int id,
+    required String title,
+    required String body,
+    required NotificationDetails notificationDetails,
+    String? payload,
+  }) => _plugin.show(
+    id: id,
+    title: title,
+    body: body,
+    notificationDetails: notificationDetails,
+    payload: payload,
+  );
 
   @override
   Future<void> cancel({required int id}) => _plugin.cancel(id: id);
@@ -241,13 +248,13 @@ class LocalNotificationService implements NotificationService {
     tz.Location Function()? locationProvider,
     tz.TZDateTime Function()? nowProvider,
     bool? isSupportedPlatformOverride,
-  })  : _adapter = adapter ?? FlutterLocalNotificationsAdapter(),
-        _getLocalTimezone = getLocalTimezone ?? _defaultGetLocalTimezone,
-        _now = nowProvider ??
-            (() => tz.TZDateTime.now((locationProvider ?? _defaultLocalLocation)())),
-        _isSupportedPlatformCheck = isSupportedPlatformOverride == null
-            ? _defaultIsSupportedPlatform
-            : (() => isSupportedPlatformOverride);
+  }) : _adapter = adapter ?? FlutterLocalNotificationsAdapter(),
+       _getLocalTimezone = getLocalTimezone ?? _defaultGetLocalTimezone,
+       _now =
+           nowProvider ?? (() => tz.TZDateTime.now((locationProvider ?? _defaultLocalLocation)())),
+       _isSupportedPlatformCheck = isSupportedPlatformOverride == null
+           ? _defaultIsSupportedPlatform
+           : (() => isSupportedPlatformOverride);
 
   final NotificationSchedulerAdapter _adapter;
   final Future<String> Function() _getLocalTimezone;
@@ -281,14 +288,8 @@ class LocalNotificationService implements NotificationService {
   static bool _defaultIsSupportedPlatform() {
     if (kIsWeb) return false;
     return switch (defaultTargetPlatform) {
-      TargetPlatform.android ||
-      TargetPlatform.iOS ||
-      TargetPlatform.macOS =>
-        true,
-      TargetPlatform.linux ||
-      TargetPlatform.windows ||
-      TargetPlatform.fuchsia =>
-        false,
+      TargetPlatform.android || TargetPlatform.iOS || TargetPlatform.macOS => true,
+      TargetPlatform.linux || TargetPlatform.windows || TargetPlatform.fuchsia => false,
     };
   }
 
@@ -329,6 +330,13 @@ class LocalNotificationService implements NotificationService {
         importance: Importance.high,
       ),
     );
+    await _adapter.createAndroidChannel(
+      const AndroidNotificationChannel(
+        qingsongAgendaChannelId,
+        _agendaName,
+        importance: Importance.high,
+      ),
+    );
     _initialized = true;
   }
 
@@ -340,11 +348,7 @@ class LocalNotificationService implements NotificationService {
     }
     if (defaultTargetPlatform == TargetPlatform.iOS ||
         defaultTargetPlatform == TargetPlatform.macOS) {
-      return _adapter.requestDarwinPermissions(
-        alert: true,
-        badge: true,
-        sound: true,
-      );
+      return _adapter.requestDarwinPermissions(alert: true, badge: true, sound: true);
     }
     return false;
   }
@@ -359,9 +363,9 @@ class LocalNotificationService implements NotificationService {
     final blockEnd = blockStart + 99;
 
     for (final req in pending) {
+      if (req.payload?.startsWith('qingsong:') == true) continue;
       final matchesPayload = req.payload == payload;
-      final matchesRange =
-          hasSafeRange && req.id >= blockStart && req.id <= blockEnd;
+      final matchesRange = hasSafeRange && req.id >= blockStart && req.id <= blockEnd;
       if (matchesPayload || matchesRange) {
         await _adapter.cancel(id: req.id);
       }
@@ -378,8 +382,7 @@ class LocalNotificationService implements NotificationService {
       return;
     }
 
-    final enabledReminders =
-        reminders.where((r) => r.habitId == habit.id && r.enabled).toList();
+    final enabledReminders = reminders.where((r) => r.habitId == habit.id && r.enabled).toList();
     if (enabledReminders.isEmpty) return;
 
     final now = _now();
@@ -440,6 +443,7 @@ class LocalNotificationService implements NotificationService {
 
     final pending = await _adapter.pendingNotificationRequests();
     for (final req in pending) {
+      if (req.id >= 70000000 || req.payload?.startsWith('qingsong:') == true) continue;
       final payloadHabitId = _parseHabitIdFromPayload(req.payload);
       if (payloadHabitId != null) {
         if (!knownHabitIds.contains(payloadHabitId)) {
@@ -455,10 +459,7 @@ class LocalNotificationService implements NotificationService {
   }
 
   @override
-  Future<void> syncReportReminder({
-    required bool enabled,
-    required int minutesOfDay,
-  }) async {
+  Future<void> syncReportReminder({required bool enabled, required int minutesOfDay}) async {
     if (!_isSupportedPlatform) return;
     await _adapter.cancel(id: weeklyReportNotificationId);
     if (!enabled) return;
@@ -485,15 +486,95 @@ class LocalNotificationService implements NotificationService {
       id: testNotificationId,
       title: '轻松打卡 · 通知测试成功',
       body: '提醒推送通道工作正常，打卡提醒将准时送达！',
-      scheduledDate: tz.TZDateTime.from(
-        now.add(const Duration(seconds: 2)),
-        now.location,
-      ),
+      scheduledDate: tz.TZDateTime.from(now.add(const Duration(seconds: 2)), now.location),
       notificationDetails: _notificationDetails,
       androidScheduleMode: AndroidScheduleMode.inexactAllowWhileIdle,
       payload: 'test:ping',
     );
     return true;
+  }
+
+  Future<void> _queue = Future.value();
+  @override
+  Future<void> syncQingsongDeadlines(
+    List<QingsongNotice> notices, {
+    required bool enabled,
+    required List<int> reminderMinutes,
+  }) {
+    final operation = _queue.then((_) => _scheduleAgenda(notices, enabled, reminderMinutes));
+    _queue = operation.catchError((Object _) {});
+    return operation;
+  }
+
+  Future<void> _scheduleAgenda(
+    List<QingsongNotice> notices,
+    bool enabled,
+    List<int> reminderMinutes,
+  ) async {
+    if (!_isSupportedPlatform) return;
+    final used = <int>{};
+    for (final req in await _adapter.pendingNotificationRequests()) {
+      if (req.id < 70000000 || req.id >= 71000000) continue;
+      if (req.payload?.startsWith(habitPayloadPrefix) == true) {
+        used.add(req.id);
+      } else {
+        await _adapter.cancel(id: req.id);
+      }
+    }
+    if (!enabled) return;
+    final now = _now();
+    final pending = <({tz.TZDateTime at, QingsongNotice notice, int minutes})>[];
+    for (final notice in notices) {
+      if (notice.isArchived ||
+          !RegExp(r'^\d{4}-\d{2}-\d{2}( \d{2}:\d{2})?$').hasMatch(notice.deadline ?? '')) {
+        continue;
+      }
+      final d = parseNoticeDeadline(notice.deadline);
+      if (d == null || !notice.deadline!.startsWith(dateKey(d))) continue;
+      final deadline = tz.TZDateTime(now.location, d.year, d.month, d.day, d.hour, d.minute);
+      for (final minutes in reminderMinutes.toSet()) {
+        if (minutes <= 0) continue;
+        final at = deadline.subtract(Duration(minutes: minutes));
+        if (at.isAfter(now)) pending.add((at: at, notice: notice, minutes: minutes));
+      }
+    }
+    pending.sort((a, b) {
+      final time = a.at.compareTo(b.at);
+      return time != 0 ? time : a.notice.id.compareTo(b.notice.id);
+    });
+    for (final item in pending.take(60)) {
+      final n = item.notice;
+      var id = 70000000 + agendaNotificationHash('${n.id}:${item.minutes}') % 1000000;
+      while (!used.add(id)) {
+        id = id == 70999999 ? 70000000 : id + 1;
+      }
+      await _adapter.zonedSchedule(
+        id: id,
+        title: n.title,
+        body: '截止时间 ${n.deadline}',
+        scheduledDate: item.at,
+        notificationDetails: _agendaDetails,
+        androidScheduleMode: AndroidScheduleMode.inexactAllowWhileIdle,
+        payload: 'qingsong:${n.id}',
+      );
+    }
+  }
+
+  @override
+  Future<void> showQingsongPushNotification({
+    required int id,
+    required String title,
+    required String body,
+    String? payload,
+  }) async {
+    if (!_isSupportedPlatform) return;
+    await _adapter.show(
+      id: id,
+      title: title,
+      body: body,
+      notificationDetails: _agendaDetails,
+      payload: payload,
+    );
   }
 
   int? _parseHabitIdFromPayload(String? payload) {

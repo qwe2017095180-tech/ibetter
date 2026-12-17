@@ -16,6 +16,7 @@ import 'package:ibetter/features/qingsong/qingsong_client.dart';
 import 'package:ibetter/features/qingsong/qingsong_config.dart';
 import 'package:ibetter/features/qingsong/qingsong_notice_cache.dart';
 import 'package:ibetter/features/qingsong/qingsong_providers.dart';
+import 'package:ibetter/features/reminders/notification_service.dart';
 import 'package:material_ui/material_ui.dart';
 
 class _BoardFakeApi implements QingsongApi {
@@ -99,6 +100,7 @@ void main() {
     return ProviderScope(
       overrides: [
         databaseProvider.overrideWithValue(db),
+        notificationServiceProvider.overrideWithValue(NoopNotificationService()),
         todayProvider.overrideWithValue(fixedToday),
         nowProvider.overrideWithValue(() => fixedNow),
         appPrefsStoreProvider.overrideWithValue(MemoryAppPrefsStore()),

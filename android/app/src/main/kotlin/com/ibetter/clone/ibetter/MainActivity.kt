@@ -121,6 +121,49 @@ class MainActivity : FlutterActivity() {
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, NATIVE_BRIDGE_CHANNEL)
             .setMethodCallHandler { call, result ->
                 when (call.method) {
+                    "configureQingsongBackground" -> {
+                        runCatching { QingsongBackgroundStore.configure(this, call.arguments as Map<*, *>) }
+                        result.success(null)
+                    }
+                    "triggerQingsongBackgroundPoll" -> {
+                        kotlin.concurrent.thread {
+                            runCatching { QingsongMailbox(applicationContext).read(false) }
+                            runOnUiThread { result.success(null) }
+                        }
+                    }
+                    "readBackgroundNoticesCache" -> {
+                        kotlin.concurrent.thread {
+                            val data = runCatching { QingsongBackgroundStore.read(applicationContext) }.getOrNull()
+                            runOnUiThread { result.success(data) }
+                        }
+                    }
+                    "claimQingsongPush" -> result.success(runCatching {
+                        QingsongBackgroundStore.claim(this, call.argument<String>("id").orEmpty(),
+                            call.argument<String>("relaySecret").orEmpty())
+                    }.getOrDefault(false))
+                    "refreshQingsongWidget" -> {
+                        runCatching { CheckInWidgetProvider.refresh(this) }
+                        result.success(null)
+                    }
+                    "consumeQingsongTab" -> {
+                        val open = intent?.getStringExtra("open_tab") == "qingsong" ||
+                            intent?.getStringExtra("payload")?.startsWith("qingsong:") == true
+                        if (open) {
+                            intent?.removeExtra("open_tab")
+                            intent?.removeExtra("payload")
+                        }
+                        result.success(open)
+                    }
+                    "isIgnoringBatteryOptimizations" -> result.success(runCatching {
+                        Build.VERSION.SDK_INT < 23 || (getSystemService(POWER_SERVICE) as android.os.PowerManager)
+                            .isIgnoringBatteryOptimizations(packageName)
+                    }.getOrDefault(false))
+                    "openBatteryOptimizationSettings" -> result.success(runCatching {
+                        if (Build.VERSION.SDK_INT >= 23) {
+                            startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                            true
+                        } else false
+                    }.getOrDefault(false))
                     "pickImage" -> {
                         val slot = call.argument<String>("slot") ?: "avatar"
                         if (pendingImageResult != null) {
@@ -200,6 +243,11 @@ class MainActivity : FlutterActivity() {
                     else -> result.notImplemented()
                 }
             }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
     }
 
     override fun onDestroy() {

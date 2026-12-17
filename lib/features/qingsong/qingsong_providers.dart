@@ -1,11 +1,19 @@
+import 'dart:async';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../core/platform/native_bridge.dart';
 import '../../core/providers.dart';
 import '../../domain/models/agenda_item.dart';
 import '../../domain/models/qingsong_notice.dart';
+import '../reminders/local_notification_service.dart';
+import '../reminders/notification_service.dart';
+import 'qingsong_adaptive_client.dart';
 import 'qingsong_client.dart';
 import 'qingsong_config.dart';
 import 'qingsong_notice_cache.dart';
+import 'qingsong_relay_client.dart';
+import 'qingsong_relay_crypto.dart';
 import 'qingsong_sync_service.dart';
 
 final qingsongConfigStoreProvider = Provider<QingsongConfigStore>(
@@ -20,8 +28,30 @@ final qingsongNoticeCacheStoreProvider = Provider<QingsongNoticeCacheStore>(
 typedef QingsongApiFactory = QingsongApi Function(Uri baseUri, String token);
 
 final qingsongApiFactoryProvider = Provider<QingsongApiFactory>(
-  (ref) => (baseUri, token) => QingsongClient(baseUri: baseUri, token: token),
+  (ref) =>
+      (baseUri, token) =>
+          QingsongClient(baseUri: baseUri, token: token, timeout: const Duration(seconds: 2)),
 );
+
+QingsongApi _client(Ref ref, QingsongConfig c) {
+  final lan = c.useLan ? ref.read(qingsongApiFactoryProvider)(c.baseUri!, c.token) : null;
+  if (!c.useRelay && lan != null) return lan;
+  return QingsongAdaptiveClient(c, lan: lan);
+}
+
+Future<void> _deadlines(Ref ref, List<QingsongNotice> notices, QingsongConfig c) async {
+  try {
+    await ref
+        .read(notificationServiceProvider)
+        .syncQingsongDeadlines(
+          notices,
+          enabled: c.deadlineReminderEnabled,
+          reminderMinutes: c.deadlineReminderMinutes,
+        );
+  } catch (_) {
+    // Missing notification permissions or a platform plugin must not undo a sync.
+  }
+}
 
 /// Watches all visible local/synced agenda items across every date for the board view.
 final allVisibleAgendaProvider = StreamProvider<List<AgendaItem>>(
@@ -32,40 +62,103 @@ class QingsongConfigNotifier extends AsyncNotifier<QingsongConfig> {
   @override
   Future<QingsongConfig> build() => ref.watch(qingsongConfigStoreProvider).load();
 
+  Future<void> _writes = Future.value();
+
   Future<void> _update(QingsongConfig Function(QingsongConfig current) fn) async {
     final current = state.asData?.value ?? await ref.read(qingsongConfigStoreProvider).load();
     final updated = fn(current);
     state = AsyncData(updated);
-    await ref.read(qingsongConfigStoreProvider).save(updated);
+    final store = ref.read(qingsongConfigStoreProvider);
+    _writes = _writes.then((_) => store.save(updated));
+    await _writes;
   }
 
-  Future<void> setAddress(String address) =>
-      _update((c) => c.copyWith(address: address.trim()));
+  Future<void> configureNative(QingsongConfig c) =>
+      ref.read(nativeBridgeProvider).configureQingsongBackground({
+        'relayUrl': normalizeRelayUrl(c.relayUrl) ?? defaultRelayUrl,
+        'relaySecret': c.useRelay ? c.relaySecret.trim() : '',
+        'backgroundSyncEnabled': c.useRelay && c.backgroundSyncEnabled,
+        'realtimeEnabled': c.useRelay && c.realtimeForegroundService,
+        'pushAlertEnabled': c.pushAlertEnabled,
+        'lastEventId': c.lastRelayEventId,
+        'notifiedPushIds': c.notifiedPushIds,
+      });
+
+  Future<void> change(QingsongConfig Function(QingsongConfig) fn) async {
+    final before = await future;
+    await _update(fn);
+    final current = await future;
+    await configureNative(current);
+    if (before.deadlineReminderEnabled != current.deadlineReminderEnabled ||
+        before.deadlineReminderMinutes != current.deadlineReminderMinutes) {
+      await _deadlines(ref, await ref.read(qingsongNoticesProvider.future), current);
+    }
+  }
+
+  Future<void> pair(QingsongPairingPayload payload) => change(
+    (c) => c.copyWith(
+      relayUrl: payload.relayUrl,
+      relaySecret: payload.secret,
+      address: payload.lanAddress ?? '',
+      token: payload.lanToken ?? '',
+      connectionMode: 'auto',
+      clearLastSyncAt: true,
+    ),
+  );
+
+  Future<void> recordTransport(String transport) =>
+      _update((c) => c.copyWith(lastTransport: transport));
+
+  Future<void> recordSnapshot(
+    SyncResult result,
+    String transport,
+    int now,
+    List<String> notified,
+  ) => _update(
+    (c) => c.copyWith(
+      lastSyncAt: now,
+      lastTransport: transport,
+      lastSnapshotAt: result.serverTime > 0 ? result.serverTime : now,
+      lastRelayEventId: result.lastEventId.isEmpty ? null : result.lastEventId,
+      notifiedPushIds: [...c.notifiedPushIds, ...notified],
+    ),
+  );
+
+  Future<void> rememberPushIds(List<String> ids, {String? cursor}) async {
+    await _update(
+      (c) => c.copyWith(notifiedPushIds: [...c.notifiedPushIds, ...ids], lastRelayEventId: cursor),
+    );
+  }
+
+  Future<void> setAddress(String address) => _update((c) => c.copyWith(address: address.trim()));
 
   Future<void> setToken(String token) =>
       _update((c) => c.copyWith(token: token.trim().toUpperCase()));
 
-  Future<void> setAutoSync(bool enabled) =>
-      _update((c) => c.copyWith(autoSync: enabled));
+  Future<void> setAutoSync(bool enabled) => _update((c) => c.copyWith(autoSync: enabled));
 
   Future<void> recordSyncSuccess(int timestampMs) =>
       _update((c) => c.copyWith(lastSyncAt: timestampMs));
 
-  Future<void> clearConnection() => _update(
-        (c) => c.copyWith(address: '', token: '', clearLastSyncAt: true),
-      );
+  Future<void> clearConnection() => change(
+    (c) => c.copyWith(
+      address: '',
+      token: '',
+      relaySecret: '',
+      lastTransport: '',
+      clearLastSyncAt: true,
+    ),
+  );
 }
 
-final qingsongConfigProvider =
-    AsyncNotifierProvider<QingsongConfigNotifier, QingsongConfig>(
+final qingsongConfigProvider = AsyncNotifierProvider<QingsongConfigNotifier, QingsongConfig>(
   QingsongConfigNotifier.new,
 );
 
 /// Cached PC notices controller powering the offline-capable "全部日程" board.
 class QingsongNoticesNotifier extends AsyncNotifier<List<QingsongNotice>> {
   @override
-  Future<List<QingsongNotice>> build() =>
-      ref.watch(qingsongNoticeCacheStoreProvider).load();
+  Future<List<QingsongNotice>> build() => ref.watch(qingsongNoticeCacheStoreProvider).load();
 
   Future<void> replaceFromSync(List<QingsongNotice> notices) async {
     final copy = List<QingsongNotice>.unmodifiable(notices);
@@ -73,11 +166,17 @@ class QingsongNoticesNotifier extends AsyncNotifier<List<QingsongNotice>> {
     await ref.read(qingsongNoticeCacheStoreProvider).save(copy);
   }
 
+  Future<void> reflectCompletion(String remoteId, bool done) async {
+    final notices = await future;
+    final notice = notices.where((n) => n.id == remoteId).firstOrNull;
+    if (notice == null) return;
+    await _replaceItem(notice.copyWith(status: done ? 'done' : 'todo'));
+    await _deadlines(ref, await future, await ref.read(qingsongConfigProvider.future));
+  }
+
   Future<void> _replaceItem(QingsongNotice updated) async {
     final current = state.asData?.value ?? await future;
-    final next = [
-      for (final n in current) n.id == updated.id ? updated : n,
-    ];
+    final next = [for (final n in current) n.id == updated.id ? updated : n];
     final frozen = List<QingsongNotice>.unmodifiable(next);
     state = AsyncData(frozen);
     await ref.read(qingsongNoticeCacheStoreProvider).save(frozen);
@@ -111,8 +210,7 @@ class QingsongNoticesNotifier extends AsyncNotifier<List<QingsongNotice>> {
       final allLocal = await repo.getAll();
       for (final item in allLocal) {
         final matchRemote = item.remoteId == notice.id;
-        final matchExternal =
-            notice.externalId != null && item.clientId == notice.externalId;
+        final matchExternal = notice.externalId != null && item.clientId == notice.externalId;
         if (matchRemote || matchExternal) {
           linkedLocal = item;
           await repo.setDone(item.id, nextStatus == 'done');
@@ -122,12 +220,12 @@ class QingsongNoticesNotifier extends AsyncNotifier<List<QingsongNotice>> {
     }
 
     final config = await ref.read(qingsongConfigProvider.future);
-    final uri = config.baseUri;
-    if (!config.isConfigured || uri == null) {
+    await _deadlines(ref, await future, config);
+    if (!config.useLan && !config.useRelay) {
       return '已在本地更新，连上电脑同步后生效';
     }
 
-    final api = ref.read(qingsongApiFactoryProvider)(uri, config.token);
+    final api = _client(ref, config);
     try {
       final serverNotice = await api.setNoticeStatus(notice.id, nextStatus);
       if (serverNotice != null) {
@@ -162,16 +260,12 @@ class QingsongNoticesNotifier extends AsyncNotifier<List<QingsongNotice>> {
 
 final qingsongNoticesProvider =
     AsyncNotifierProvider<QingsongNoticesNotifier, List<QingsongNotice>>(
-  QingsongNoticesNotifier.new,
-);
+      QingsongNoticesNotifier.new,
+    );
 
 /// 同步运行态（用于 UI 展示进度与最近结果）。
 class QingsongSyncState {
-  const QingsongSyncState({
-    this.syncing = false,
-    this.lastSummary,
-    this.lastError,
-  });
+  const QingsongSyncState({this.syncing = false, this.lastSummary, this.lastError});
 
   final bool syncing;
   final String? lastSummary;
@@ -193,11 +287,7 @@ class QingsongSyncState {
 }
 
 class QingsongSyncOutcome {
-  const QingsongSyncOutcome({
-    required this.ok,
-    required this.message,
-    this.result,
-  });
+  const QingsongSyncOutcome({required this.ok, required this.message, this.result});
 
   final bool ok;
   final String message;
@@ -209,71 +299,156 @@ class QingsongSyncController extends Notifier<QingsongSyncState> {
   QingsongSyncState build() => const QingsongSyncState();
 
   Future<QingsongSyncOutcome> testConnection() async {
-    final config = await ref.read(qingsongConfigProvider.future);
-    final uri = config.baseUri;
-    if (uri == null) {
-      return const QingsongSyncOutcome(ok: false, message: '请先填写电脑地址（如 192.168.1.8:7790）');
+    final c = await ref.read(qingsongConfigProvider.future);
+    if (!c.useLan && !c.useRelay) {
+      return const QingsongSyncOutcome(ok: false, message: '请先配置所选连接方式');
     }
-    if (config.token.trim().isEmpty) {
-      return const QingsongSyncOutcome(ok: false, message: '请先填写配对码');
-    }
-    final api = ref.read(qingsongApiFactoryProvider)(uri, config.token);
+    final api = _client(ref, c);
     try {
       final ping = await api.ping();
+      final transport = api is QingsongRelayExtensions ? api.lastTransport : lanTransport;
+      await ref.read(qingsongConfigProvider.notifier).recordTransport(transport);
       return QingsongSyncOutcome(
         ok: true,
-        message: '已连上轻松日程 v${ping.version}',
+        message: transport == mailboxTransport
+            ? '加密通道正常，电脑当前离线，已读取缓存日程'
+            : '已连上轻松日程 v${ping.version}',
       );
-    } on QingsongException catch (e) {
-      return QingsongSyncOutcome(ok: false, message: e.message);
     } catch (e) {
-      return QingsongSyncOutcome(ok: false, message: '测试连接失败：$e');
+      return QingsongSyncOutcome(
+        ok: false,
+        message: e is QingsongException ? e.message : '测试连接失败，请检查网络',
+      );
     }
   }
 
-  /// 执行一次双向同步；[silent] 为 true 时跳过未配置或正在同步的情况且不弹窗。
-  Future<QingsongSyncOutcome> sync({bool silent = false}) async {
-    if (state.syncing) {
-      return const QingsongSyncOutcome(ok: false, message: '正在同步中');
+  Future<String> triggerRemoteOrganize() async {
+    try {
+      final c = await ref.read(qingsongConfigProvider.future);
+      return await QingsongAdaptiveClient(c).triggerRemoteOrganize();
+    } catch (e) {
+      return e is QingsongException ? e.message : '远程整理失败，请检查网络';
     }
+  }
+
+  // Serialize SSE, background imports and explicit syncs so a stale response
+  // cannot overwrite a newer snapshot while SQLite is still being updated.
+  Future<void> _tail = Future.value();
+  Future<T> _enqueue<T>(Future<T> Function() action) {
+    final next = _tail.then((_) => action());
+    _tail = next.then<void>((_) {}, onError: (Object _) {});
+    return next;
+  }
+
+  Future<void> importBackground() async {
+    final c = await ref.read(qingsongConfigProvider.future);
+    if (!c.useRelay) return;
+    final cache = await ref.read(nativeBridgeProvider).readBackgroundNoticesCache();
+    if (cache == null || !ref.mounted) return;
+    final ids = cache['notifiedPushIds'];
+    if (ids is List && ids.isNotEmpty) {
+      await ref
+          .read(qingsongConfigProvider.notifier)
+          .rememberPushIds(ids.whereType<String>().toList());
+    }
+    final snapshot = RelaySnapshot.parse(cache, eventId: cache['lastEventId']?.toString() ?? '');
+    if (snapshot != null) await receive(snapshot, c, background: true);
+  }
+
+  Future<void> receive(RelaySnapshot snapshot, QingsongConfig source, {bool background = false}) =>
+      _enqueue(() async {
+        if (!ref.mounted) return;
+        final c = await ref.read(qingsongConfigProvider.future);
+        if (!c.useRelay || c.relaySecret != source.relaySecret || c.relayUrl != source.relayUrl) {
+          return;
+        }
+        if (snapshot.serverTime <= c.lastSnapshotAt && c.lastSnapshotAt != 0) {
+          final ids = await _alerts(c, snapshot.pushAlerts);
+          if (ids.isNotEmpty || (!background && snapshot.lastEventId.isNotEmpty)) {
+            await ref
+                .read(qingsongConfigProvider.notifier)
+                .rememberPushIds(
+                  ids,
+                  cursor: background || snapshot.lastEventId.isEmpty ? null : snapshot.lastEventId,
+                );
+          }
+          return;
+        }
+        final result = await QingsongSyncService(
+          api: _client(ref, c),
+          repository: ref.read(agendaRepositoryProvider),
+        ).merge(snapshot);
+        await _finish(result, background ? mailboxTransport : relayTransport);
+      });
+
+  Future<List<String>> _alerts(QingsongConfig c, List<QingsongPushAlert> alerts) async {
+    final sent = <String>[];
+    for (final alert in alerts) {
+      if (!c.pushAlertEnabled || c.notifiedPushIds.contains(alert.id) || sent.contains(alert.id)) {
+        continue;
+      }
+      if (!await ref.read(nativeBridgeProvider).claimQingsongPush(alert.id, c.relaySecret)) {
+        sent.add(alert.id);
+        continue;
+      }
+      try {
+        await ref
+            .read(notificationServiceProvider)
+            .showQingsongPushNotification(
+              id: 71000000 + agendaNotificationHash(alert.id) % 1000000,
+              title: alert.title,
+              body: alert.body,
+              payload: 'qingsong:${alert.noticeId ?? ''}',
+            );
+        sent.add(alert.id);
+      } catch (_) {
+        // Platform notifications are optional.
+      }
+    }
+    return sent;
+  }
+
+  Future<void> _finish(SyncResult result, String transport) async {
+    await ref.read(qingsongNoticesProvider.future);
+    await ref.read(qingsongNoticesProvider.notifier).replaceFromSync(result.fetchedNotices);
+    final c = await ref.read(qingsongConfigProvider.future);
+    final sent = await _alerts(c, result.pushAlerts);
+    await _deadlines(ref, result.fetchedNotices, c);
+    final now = ref.read(nowProvider)().millisecondsSinceEpoch;
+    await ref.read(qingsongConfigProvider.notifier).recordSnapshot(result, transport, now, sent);
+    unawaited(ref.read(nativeBridgeProvider).refreshQingsongWidget());
+  }
+
+  Future<QingsongSyncOutcome> sync({bool silent = false}) => _enqueue(() async {
     final config = await ref.read(qingsongConfigProvider.future);
-    final uri = config.baseUri;
-    if (uri == null || config.token.trim().isEmpty) {
+    if (!config.useLan && !config.useRelay) {
       return const QingsongSyncOutcome(ok: false, message: '尚未配置轻松日程连接');
     }
     if (silent && !config.autoSync) {
       return const QingsongSyncOutcome(ok: false, message: '已关闭自动同步');
     }
-
     state = state.copyWith(syncing: true, clearLastError: true);
     try {
-      final api = ref.read(qingsongApiFactoryProvider)(uri, config.token);
-      final service = QingsongSyncService(
+      final api = _client(ref, config);
+      final result = await QingsongSyncService(
         api: api,
         repository: ref.read(agendaRepositoryProvider),
-        noticeCacheStore: ref.read(qingsongNoticeCacheStoreProvider),
-      );
-      final result = await service.sync();
-      await ref.read(qingsongNoticesProvider.notifier).replaceFromSync(result.fetchedNotices);
-      final now = ref.read(nowProvider)().millisecondsSinceEpoch;
-      await ref.read(qingsongConfigProvider.notifier).recordSyncSuccess(now);
-      final msg = result.warnings.isEmpty
-          ? '同步完成：${result.summary}'
-          : '同步完成：${result.summary}（${result.warnings.first}）';
+      ).sync(lastSnapshotAt: config.lastSnapshotAt);
+      final transport = api is QingsongRelayExtensions ? api.lastTransport : lanTransport;
+      await _finish(result, transport);
+      final prefix = result.fromOfflineMailbox ? '电脑离线，已读取加密信箱' : '同步完成';
+      final message =
+          '$prefix：${result.summary}${result.warnings.isEmpty ? '' : '（${result.warnings.first}）'}';
       state = state.copyWith(syncing: false, lastSummary: result.summary, clearLastError: true);
-      return QingsongSyncOutcome(ok: true, message: msg, result: result);
-    } on QingsongException catch (e) {
-      state = state.copyWith(syncing: false, lastError: e.message);
-      return QingsongSyncOutcome(ok: false, message: e.message);
+      return QingsongSyncOutcome(ok: true, message: message, result: result);
     } catch (e) {
-      final msg = '同步失败：$e';
-      state = state.copyWith(syncing: false, lastError: msg);
-      return QingsongSyncOutcome(ok: false, message: msg);
+      final message = e is QingsongException ? e.message : '同步失败，请检查网络并重试';
+      state = state.copyWith(syncing: false, lastError: message);
+      return QingsongSyncOutcome(ok: false, message: message);
     }
-  }
+  });
 }
 
-final qingsongSyncProvider =
-    NotifierProvider<QingsongSyncController, QingsongSyncState>(
+final qingsongSyncProvider = NotifierProvider<QingsongSyncController, QingsongSyncState>(
   QingsongSyncController.new,
 );

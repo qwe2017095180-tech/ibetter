@@ -1,3 +1,5 @@
+import 'package:flutter/foundation.dart' show defaultTargetPlatform, kIsWeb, TargetPlatform;
+import 'package:flutter/services.dart' show Clipboard;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
@@ -5,11 +7,14 @@ import 'package:material_ui/material_ui.dart';
 import '../../app/app_brand.dart';
 import '../../app/router.dart';
 import '../../app/theme/app_colors.dart';
+import '../../core/platform/native_bridge.dart';
 import '../../core/widgets/common.dart';
 import '../icon_picker/icon_registry.dart';
 import '../qingsong/qingsong_client.dart';
 import '../qingsong/qingsong_config.dart';
 import '../qingsong/qingsong_providers.dart';
+import '../qingsong/qingsong_relay_crypto.dart';
+import '../reminders/notification_service.dart';
 import '../updates/update_dialog.dart';
 import '../updates/update_models.dart';
 import '../updates/update_providers.dart';
@@ -23,6 +28,130 @@ class MorePage extends ConsumerStatefulWidget {
 }
 
 class _MorePageState extends ConsumerState<MorePage> {
+  bool _manual = false;
+  bool _pairing = false;
+  static const _options = {15: '15 分钟', 30: '30 分钟', 60: '1 小时', 120: '2 小时', 1440: '1 天'};
+
+  Future<void> _requestNotifications() async {
+    try {
+      await ref.read(notificationServiceProvider).requestPermission();
+    } catch (_) {
+      // Keep pairing usable without OS notification support.
+    }
+  }
+
+  Future<void> _pair() async {
+    if (_pairing) return;
+    setState(() => _pairing = true);
+    try {
+      String? raw;
+      try {
+        raw = (await Clipboard.getData(Clipboard.kTextPlain))?.text;
+      } catch (_) {}
+      if (!mounted) return;
+      var payload = parseQingsongPairingInput(raw ?? '');
+      if (payload == null) {
+        raw = await _showTextPromptDialog(
+          title: '粘贴配对口令',
+          description: '从电脑端「连接轻松打卡」复制完整口令。请勿将口令分享给他人。',
+          initialValue: '',
+          hintText: 'qingsong://pair?...',
+          fieldKey: const ValueKey('qingsong_pair_input'),
+          private: true,
+        );
+        if (raw == null || !mounted) return;
+        payload = parseQingsongPairingInput(raw);
+      }
+      if (payload == null) {
+        _showSnack('口令无效，请重新复制完整的 v2 配对口令');
+        return;
+      }
+      await ref.read(qingsongConfigProvider.notifier).pair(payload);
+      if (!mounted) return;
+      await _requestNotifications();
+      if (!mounted) return;
+      final sync = ref.read(qingsongSyncProvider.notifier);
+      final test = await sync.testConnection();
+      if (!mounted) return;
+      final result = await sync.sync();
+      _showSnack(result.ok ? result.message : '已保存口令，${test.ok ? result.message : test.message}');
+    } finally {
+      if (mounted) setState(() => _pairing = false);
+    }
+  }
+
+  Future<void> _editRelay(QingsongConfig c, bool secret) async {
+    final saved = await _showTextPromptDialog(
+      title: secret ? '跨网密钥' : '中继服务器地址',
+      description: secret ? '填写电脑提供的 32 位密钥，区分大小写。' : '请使用与电脑端相同的中继服务器。',
+      initialValue: secret ? c.relaySecret : c.relayUrl,
+      hintText: secret ? '32 位密钥' : defaultRelayUrl,
+      private: secret,
+      clearLabel: secret ? '清除' : null,
+    );
+    if (!mounted || saved == null) return;
+    if (secret ? saved.isNotEmpty && !validRelaySecret(saved) : normalizeRelayUrl(saved) == null) {
+      _showSnack(secret ? '密钥格式有误' : '中继服务器地址无效');
+      return;
+    }
+    await ref
+        .read(qingsongConfigProvider.notifier)
+        .change(
+          (old) => secret
+              ? old.copyWith(relaySecret: saved)
+              : old.copyWith(relayUrl: normalizeRelayUrl(saved)),
+        );
+    if (mounted && secret && saved.isNotEmpty) await _requestNotifications();
+  }
+
+  Future<void> _pickMinutes(QingsongConfig c) async {
+    final selected = c.deadlineReminderMinutes.toSet();
+    final saved = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (context, update) => AlertDialog(
+          title: const Text('截止前本地提醒'),
+          scrollable: true,
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              for (final option in _options.entries)
+                CheckboxListTile(
+                  title: Text(option.value),
+                  value: selected.contains(option.key),
+                  onChanged: (value) => update(() {
+                    if (value == true) {
+                      selected.add(option.key);
+                    } else {
+                      selected.remove(option.key);
+                    }
+                  }),
+                ),
+            ],
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('取消')),
+            FilledButton(
+              onPressed: selected.isEmpty ? null : () => Navigator.pop(ctx, true),
+              child: const Text('保存'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (saved == true && mounted) {
+      await ref
+          .read(qingsongConfigProvider.notifier)
+          .change(
+            (old) => old.copyWith(
+              deadlineReminderEnabled: true,
+              deadlineReminderMinutes: selected.toList()..sort(),
+            ),
+          );
+      if (mounted) await _requestNotifications();
+    }
+  }
+
   bool _checking = false;
   bool _testingQingsong = false;
 
@@ -137,6 +266,7 @@ class _MorePageState extends ConsumerState<MorePage> {
     Key? fieldKey,
     String? clearLabel,
     bool uppercase = false,
+    bool private = false,
     List<({String label, String value})> presets = const [],
   }) {
     return showDialog<String>(
@@ -149,6 +279,7 @@ class _MorePageState extends ConsumerState<MorePage> {
         fieldKey: fieldKey,
         clearLabel: clearLabel,
         uppercase: uppercase,
+        private: private,
         presets: presets,
       ),
     );
@@ -174,7 +305,7 @@ class _MorePageState extends ConsumerState<MorePage> {
     if (syncState.syncing) return '正在与电脑同步…';
     if (syncState.lastError != null) return '上次失败：${syncState.lastError}';
     if (config.lastSyncAt == null) {
-      return config.isConfigured ? '尚未同步，点击立即同步' : '请先填写电脑地址和配对码';
+      return config.isConfigured ? '尚未同步，点击立即同步' : '请粘贴配对口令或手动配置';
     }
     final d = DateTime.fromMillisecondsSinceEpoch(config.lastSyncAt!);
     final hh = d.hour.toString().padLeft(2, '0');
@@ -194,12 +325,7 @@ class _MorePageState extends ConsumerState<MorePage> {
           '所有打卡记录与提醒数据均保存在本机 SQLite 数据库中。',
           style: TextStyle(fontSize: 14, height: 1.5),
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(),
-            child: const Text('知道了'),
-          ),
-        ],
+        actions: [TextButton(onPressed: () => Navigator.of(ctx).pop(), child: const Text('知道了'))],
       ),
     );
   }
@@ -210,6 +336,32 @@ class _MorePageState extends ConsumerState<MorePage> {
     final config = ref.watch(updateConfigProvider).asData?.value ?? const UpdateConfig();
     final qsConfig = ref.watch(qingsongConfigProvider).asData?.value ?? const QingsongConfig();
     final qsSync = ref.watch(qingsongSyncProvider);
+    final settings = ref.read(qingsongConfigProvider.notifier);
+    final android = !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
+    const modes = {'auto': '自动', 'lan': '仅局域网', 'relay': '仅跨网'};
+    Widget toggle(
+      String title,
+      bool value,
+      QingsongConfig Function(QingsongConfig, bool) change, {
+      String? subtitle,
+      VoidCallback? onTap,
+      bool permission = false,
+      Key? key,
+    }) {
+      Future<void> save(bool next) async {
+        await settings.change((c) => change(c, next));
+        if (next && permission && mounted) await _requestNotifications();
+      }
+
+      return _MoreRow(
+        key: key,
+        icon: Icons.notifications_outlined,
+        title: title,
+        subtitle: subtitle,
+        trailing: Switch(value: value, onChanged: save),
+        onTap: onTap ?? () => save(!value),
+      );
+    }
 
     return Scaffold(
       backgroundColor: AppColors.background,
@@ -248,10 +400,7 @@ class _MorePageState extends ConsumerState<MorePage> {
           ),
           const Padding(
             padding: EdgeInsets.fromLTRB(20, 12, 20, 4),
-            child: Text(
-              '应用更新',
-              style: TextStyle(fontSize: 13, color: AppColors.textSecondary),
-            ),
+            child: Text('应用更新', style: TextStyle(fontSize: 13, color: AppColors.textSecondary)),
           ),
           SectionCard(
             child: Column(
@@ -305,38 +454,28 @@ class _MorePageState extends ConsumerState<MorePage> {
           ),
           const Padding(
             padding: EdgeInsets.fromLTRB(20, 12, 20, 4),
-            child: Text(
-              '轻松日程同步（局域网）',
-              style: TextStyle(fontSize: 13, color: AppColors.textSecondary),
-            ),
+            child: Text('轻松日程同步', style: TextStyle(fontSize: 13, color: AppColors.textSecondary)),
           ),
           SectionCard(
             child: Column(
               children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 14, 16, 4),
+                  child: SizedBox(
+                    width: double.infinity,
+                    child: FilledButton.icon(
+                      onPressed: _pairing ? null : _pair,
+                      icon: const Icon(Icons.link),
+                      label: Text(_pairing ? '正在配对并同步…' : '粘贴配对口令一键配对'),
+                    ),
+                  ),
+                ),
                 _MoreRow(
                   key: const ValueKey('more_qingsong_board_row'),
                   icon: Icons.event_note_outlined,
                   title: '查看全部日程',
-                  subtitle: '按全部 / 待办 / 分类 / 归档浏览轻松日程',
+                  subtitle: qsConfig.lastTransport.isEmpty ? '未连接' : qsConfig.lastTransport,
                   onTap: () => context.push(Routes.qingsongBoard),
-                ),
-                const Divider(height: 1, thickness: 1, color: AppColors.divider),
-                _MoreRow(
-                  key: const ValueKey('more_qingsong_address_row'),
-                  icon: Icons.computer_outlined,
-                  title: '电脑地址',
-                  subtitle: qsConfig.address.isEmpty
-                      ? '未配置，如 192.168.1.8:7790'
-                      : qsConfig.address,
-                  onTap: () => _editQingsongAddressDialog(qsConfig.address),
-                ),
-                const Divider(height: 1, thickness: 1, color: AppColors.divider),
-                _MoreRow(
-                  key: const ValueKey('more_qingsong_token_row'),
-                  icon: Icons.vpn_key_outlined,
-                  title: '配对码',
-                  subtitle: qsConfig.token.isEmpty ? '未配置，在电脑配对页查看' : qsConfig.token,
-                  onTap: () => _editQingsongTokenDialog(qsConfig.token),
                 ),
                 const Divider(height: 1, thickness: 1, color: AppColors.divider),
                 _MoreRow(
@@ -352,9 +491,7 @@ class _MorePageState extends ConsumerState<MorePage> {
                       : Text(
                           qsConfig.isConfigured ? '检测' : '未配对',
                           style: TextStyle(
-                            color: qsConfig.isConfigured
-                                ? AppColors.primary
-                                : AppColors.textHint,
+                            color: qsConfig.isConfigured ? AppColors.primary : AppColors.textHint,
                             fontSize: 14,
                           ),
                         ),
@@ -364,7 +501,7 @@ class _MorePageState extends ConsumerState<MorePage> {
                 _MoreRow(
                   key: const ValueKey('more_qingsong_sync_row'),
                   icon: Icons.sync,
-                  title: '立即同步日程',
+                  title: '立即同步',
                   subtitle: _formatSyncSubtitle(qsConfig, qsSync),
                   trailing: qsSync.syncing
                       ? const SizedBox(
@@ -377,27 +514,123 @@ class _MorePageState extends ConsumerState<MorePage> {
                 ),
                 const Divider(height: 1, thickness: 1, color: AppColors.divider),
                 _MoreRow(
-                  key: const ValueKey('more_qingsong_autosync_row'),
-                  icon: Icons.autorenew,
-                  title: '打开首页自动同步',
-                  trailing: Switch(
-                    value: qsConfig.autoSync,
-                    onChanged: (v) =>
-                        ref.read(qingsongConfigProvider.notifier).setAutoSync(v),
-                  ),
-                  onTap: () => ref
-                      .read(qingsongConfigProvider.notifier)
-                      .setAutoSync(!qsConfig.autoSync),
+                  icon: Icons.auto_awesome,
+                  title: '让电脑现在整理',
+                  onTap: () async {
+                    final message = await ref
+                        .read(qingsongSyncProvider.notifier)
+                        .triggerRemoteOrganize();
+                    _showSnack(message);
+                  },
                 ),
+                toggle(
+                  '自动同步',
+                  qsConfig.autoSync,
+                  (c, v) => c.copyWith(autoSync: v),
+                  subtitle: '启动和修改日程时与电脑同步',
+                  key: const ValueKey('more_qingsong_autosync_row'),
+                ),
+                toggle(
+                  '新日程与定时汇总弹窗',
+                  qsConfig.pushAlertEnabled,
+                  (c, v) => c.copyWith(pushAlertEnabled: v),
+                  permission: true,
+                ),
+                toggle(
+                  '截止前本地提醒',
+                  qsConfig.deadlineReminderEnabled,
+                  (c, v) => c.copyWith(deadlineReminderEnabled: v),
+                  subtitle: qsConfig.deadlineReminderMinutes
+                      .map((m) => _options[m] ?? '$m 分钟')
+                      .join('、'),
+                  onTap: () => _pickMinutes(qsConfig),
+                  permission: true,
+                ),
+                if (android) ...[
+                  toggle(
+                    '后台定时拉取（每 15 分钟）',
+                    qsConfig.backgroundSyncEnabled,
+                    (c, v) => c.copyWith(backgroundSyncEnabled: v),
+                    subtitle: '实际间隔由系统调度',
+                  ),
+                  toggle(
+                    '后台实时推送常驻（秒级送达）',
+                    qsConfig.realtimeForegroundService,
+                    (c, v) => c.copyWith(realtimeForegroundService: v),
+                    subtitle: '受系统运行时限和省电策略影响',
+                    permission: true,
+                  ),
+                  _MoreRow(
+                    icon: Icons.battery_charging_full,
+                    title: '电池优化白名单设置',
+                    onTap: () async {
+                      final bridge = ref.read(nativeBridgeProvider);
+                      if (await bridge.isIgnoringBatteryOptimizations()) {
+                        _showSnack('已加入电池优化白名单');
+                      } else if (!await bridge.openBatteryOptimizationSettings()) {
+                        _showSnack('请在系统电池设置中允许后台运行');
+                      }
+                    },
+                  ),
+                ],
+                _MoreRow(
+                  key: const ValueKey('qingsong_manual'),
+                  icon: Icons.tune,
+                  title: '手动配置连接',
+                  trailing: Icon(_manual ? Icons.expand_less : Icons.expand_more),
+                  onTap: () => setState(() => _manual = !_manual),
+                ),
+                if (_manual) ...[
+                  Wrap(
+                    spacing: 6,
+                    children: [
+                      for (final mode in modes.entries)
+                        ChoiceChip(
+                          label: Text(mode.value),
+                          selected: mode.key == qsConfig.connectionMode,
+                          onSelected: (_) => settings.change(
+                            (c) => c.copyWith(connectionMode: mode.key, lastTransport: ''),
+                          ),
+                        ),
+                    ],
+                  ),
+                  _MoreRow(
+                    key: const ValueKey('more_qingsong_address_row'),
+                    icon: Icons.computer_outlined,
+                    title: '电脑地址',
+                    subtitle: qsConfig.address.isEmpty
+                        ? '未配置，如 192.168.1.8:7790'
+                        : qsConfig.address,
+                    onTap: () => _editQingsongAddressDialog(qsConfig.address),
+                  ),
+                  const Divider(height: 1, thickness: 1, color: AppColors.divider),
+                  _MoreRow(
+                    key: const ValueKey('more_qingsong_token_row'),
+                    icon: Icons.vpn_key_outlined,
+                    title: '配对码',
+                    subtitle: qsConfig.token.isEmpty ? '未配置，在电脑配对页查看' : qsConfig.token,
+                    onTap: () => _editQingsongTokenDialog(qsConfig.token),
+                  ),
+                  const Divider(height: 1, thickness: 1, color: AppColors.divider),
+                  _MoreRow(
+                    icon: Icons.cloud_outlined,
+                    title: '中继服务器地址',
+                    subtitle: qsConfig.relayUrl,
+                    onTap: () => _editRelay(qsConfig, false),
+                  ),
+                  _MoreRow(
+                    icon: Icons.lock_outline,
+                    title: '跨网密钥',
+                    subtitle: qsConfig.hasRelayConfig ? '已配置' : '未配置',
+                    onTap: () => _editRelay(qsConfig, true),
+                  ),
+                ],
               ],
             ),
           ),
           const Padding(
             padding: EdgeInsets.fromLTRB(20, 12, 20, 4),
-            child: Text(
-              '关于',
-              style: TextStyle(fontSize: 13, color: AppColors.textSecondary),
-            ),
+            child: Text('关于', style: TextStyle(fontSize: 13, color: AppColors.textSecondary)),
           ),
           SectionCard(
             child: Column(
@@ -455,10 +688,7 @@ class _MoreRow extends StatelessWidget {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  Text(
-                    title,
-                    style: const TextStyle(fontSize: 16, color: AppColors.textPrimary),
-                  ),
+                  Text(title, style: const TextStyle(fontSize: 16, color: AppColors.textPrimary)),
                   if (subtitle != null) ...[
                     const SizedBox(height: 2),
                     Text(
@@ -492,6 +722,7 @@ class _TextPromptDialog extends StatefulWidget {
     this.fieldKey,
     this.clearLabel,
     this.uppercase = false,
+    this.private = false,
     this.presets = const [],
   });
 
@@ -502,6 +733,7 @@ class _TextPromptDialog extends StatefulWidget {
   final Key? fieldKey;
   final String? clearLabel;
   final bool uppercase;
+  final bool private;
   final List<({String label, String value})> presets;
 
   @override
@@ -561,8 +793,12 @@ class _TextPromptDialogState extends State<_TextPromptDialog> {
             key: widget.fieldKey,
             controller: _controller,
             autofocus: true,
-            textCapitalization:
-                widget.uppercase ? TextCapitalization.characters : TextCapitalization.none,
+            obscureText: widget.private,
+            enableSuggestions: !widget.private,
+            autocorrect: !widget.private,
+            textCapitalization: widget.uppercase
+                ? TextCapitalization.characters
+                : TextCapitalization.none,
             decoration: InputDecoration(
               hintText: widget.hintText,
               border: const OutlineInputBorder(),
@@ -577,10 +813,7 @@ class _TextPromptDialogState extends State<_TextPromptDialog> {
             onPressed: () => Navigator.of(context).pop(''),
             child: Text(widget.clearLabel!),
           ),
-        TextButton(
-          onPressed: () => Navigator.of(context).pop(),
-          child: const Text('取消'),
-        ),
+        TextButton(onPressed: () => Navigator.of(context).pop(), child: const Text('取消')),
         FilledButton(
           onPressed: () {
             final value = _controller.text.trim();
