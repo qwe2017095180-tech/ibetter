@@ -68,7 +68,18 @@ jobs:
           [[ "$RELEASE_TAG" =~ ^v[0-9A-Za-z._-]+$ ]] || exit 1
           APK_FILE="ibetter-${RELEASE_TAG}.apk"
           cp build/app/outputs/flutter-apk/app-release.apk "$APK_FILE"
-          keytool -printcert -jarfile "$APK_FILE" | grep -E "Owner:|SHA256:"
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          APKSIGNER="$(ls -1 "$SDK_DIR"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -n 1)"
+          if [ -z "$APKSIGNER" ] || [ ! -x "$APKSIGNER" ]; then
+            echo "::error::apksigner not found under $SDK_DIR/build-tools"
+            exit 1
+          fi
+          CERT_INFO="$("$APKSIGNER" verify --verbose --print-certs "$APK_FILE")"
+          echo "$CERT_INFO"
+          if echo "$CERT_INFO" | grep -qi "CN=Android Debug"; then
+            echo "::error::APK was signed with an ephemeral Android Debug key instead of the permanent release keystore!"
+            exit 1
+          fi
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
