@@ -1,4 +1,5 @@
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart' show PlatformException;
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:flutter_timezone/flutter_timezone.dart';
 import 'package:timezone/data/latest_all.dart' as tz;
@@ -119,6 +120,8 @@ abstract class NotificationSchedulerAdapter {
 
   Future<bool> requestAndroidNotificationsPermission();
 
+  Future<bool> canScheduleExactNotifications();
+
   Future<bool> requestDarwinPermissions({
     required bool alert,
     required bool badge,
@@ -172,6 +175,14 @@ class FlutterLocalNotificationsAdapter implements NotificationSchedulerAdapter {
         .resolvePlatformSpecificImplementation<AndroidFlutterLocalNotificationsPlugin>()
         ?.requestNotificationsPermission();
     return granted ?? false;
+  }
+
+  @override
+  Future<bool> canScheduleExactNotifications() async {
+    final allowed = await _plugin
+        .resolvePlatformSpecificImplementation<AndroidFlutterLocalNotificationsPlugin>()
+        ?.canScheduleExactNotifications();
+    return allowed ?? false;
   }
 
   @override
@@ -295,6 +306,54 @@ class LocalNotificationService implements NotificationService {
 
   bool get _isSupportedPlatform => _isSupportedPlatformCheck();
 
+  Future<AndroidScheduleMode> _resolveAndroidScheduleMode() async {
+    try {
+      final allowed = await _adapter.canScheduleExactNotifications();
+      return allowed
+          ? AndroidScheduleMode.exactAllowWhileIdle
+          : AndroidScheduleMode.inexactAllowWhileIdle;
+    } catch (_) {
+      return AndroidScheduleMode.inexactAllowWhileIdle;
+    }
+  }
+
+  Future<void> _scheduleNotification({
+    required int id,
+    required String title,
+    required String body,
+    required tz.TZDateTime scheduledDate,
+    required NotificationDetails notificationDetails,
+    DateTimeComponents? matchDateTimeComponents,
+    String? payload,
+    AndroidScheduleMode? mode,
+  }) async {
+    final selectedMode = mode ?? await _resolveAndroidScheduleMode();
+    try {
+      await _adapter.zonedSchedule(
+        id: id,
+        title: title,
+        body: body,
+        scheduledDate: scheduledDate,
+        notificationDetails: notificationDetails,
+        androidScheduleMode: selectedMode,
+        matchDateTimeComponents: matchDateTimeComponents,
+        payload: payload,
+      );
+    } on PlatformException {
+      if (selectedMode == AndroidScheduleMode.inexactAllowWhileIdle) rethrow;
+      await _adapter.zonedSchedule(
+        id: id,
+        title: title,
+        body: body,
+        scheduledDate: scheduledDate,
+        notificationDetails: notificationDetails,
+        androidScheduleMode: AndroidScheduleMode.inexactAllowWhileIdle,
+        matchDateTimeComponents: matchDateTimeComponents,
+        payload: payload,
+      );
+    }
+  }
+
   @override
   Future<void> init() async {
     if (!_isSupportedPlatform || _initialized) return;
@@ -389,6 +448,7 @@ class LocalNotificationService implements NotificationService {
     final title = habit.name;
     final body = habit.motto.isEmpty ? defaultReminderBody : habit.motto;
     final payload = habitPayload(habit.id);
+    final scheduleMode = await _resolveAndroidScheduleMode();
 
     final count = enabledReminders.length > maxRemindersPerHabit
         ? maxRemindersPerHabit
@@ -398,26 +458,26 @@ class LocalNotificationService implements NotificationService {
       final reminder = enabledReminders[reminderIndex];
       final minutes = reminder.minutesOfDay.clamp(0, 1439);
       if (reminder.weekdaysMask == allWeekdaysMask) {
-        await _adapter.zonedSchedule(
+        await _scheduleNotification(
           id: notificationId(habit.id, reminderIndex, dailyWeekdayIdx),
           title: title,
           body: body,
           scheduledDate: nextInstance(now, minutes),
           notificationDetails: _notificationDetails,
-          androidScheduleMode: AndroidScheduleMode.inexactAllowWhileIdle,
+          mode: scheduleMode,
           matchDateTimeComponents: DateTimeComponents.time,
           payload: payload,
         );
       } else {
         for (var weekdayIdx = 0; weekdayIdx < 7; weekdayIdx++) {
           if (!maskHas(reminder.weekdaysMask, weekdayIdx)) continue;
-          await _adapter.zonedSchedule(
+          await _scheduleNotification(
             id: notificationId(habit.id, reminderIndex, weekdayIdx),
             title: title,
             body: body,
             scheduledDate: nextInstance(now, minutes, weekdayIdx),
             notificationDetails: _notificationDetails,
-            androidScheduleMode: AndroidScheduleMode.inexactAllowWhileIdle,
+            mode: scheduleMode,
             matchDateTimeComponents: DateTimeComponents.dayOfWeekAndTime,
             payload: payload,
           );
@@ -464,13 +524,12 @@ class LocalNotificationService implements NotificationService {
     await _adapter.cancel(id: weeklyReportNotificationId);
     if (!enabled) return;
     final minutes = minutesOfDay.clamp(0, 1439);
-    await _adapter.zonedSchedule(
+    await _scheduleNotification(
       id: weeklyReportNotificationId,
       title: '每周成绩单已生成',
       body: '来看看本周你在轻松打卡的坚持成果吧！',
       scheduledDate: nextInstance(_now(), minutes, 0),
       notificationDetails: _notificationDetails,
-      androidScheduleMode: AndroidScheduleMode.inexactAllowWhileIdle,
       matchDateTimeComponents: DateTimeComponents.dayOfWeekAndTime,
       payload: weeklyReportPayload,
     );
@@ -482,13 +541,12 @@ class LocalNotificationService implements NotificationService {
     final granted = await requestPermission();
     if (!granted) return false;
     final now = _now();
-    await _adapter.zonedSchedule(
+    await _scheduleNotification(
       id: testNotificationId,
       title: '轻松打卡 · 通知测试成功',
       body: '提醒推送通道工作正常，打卡提醒将准时送达！',
       scheduledDate: tz.TZDateTime.from(now.add(const Duration(seconds: 2)), now.location),
       notificationDetails: _notificationDetails,
-      androidScheduleMode: AndroidScheduleMode.inexactAllowWhileIdle,
       payload: 'test:ping',
     );
     return true;
@@ -542,19 +600,20 @@ class LocalNotificationService implements NotificationService {
       final time = a.at.compareTo(b.at);
       return time != 0 ? time : a.notice.id.compareTo(b.notice.id);
     });
+    final scheduleMode = await _resolveAndroidScheduleMode();
     for (final item in pending.take(60)) {
       final n = item.notice;
       var id = 70000000 + agendaNotificationHash('${n.id}:${item.minutes}') % 1000000;
       while (!used.add(id)) {
         id = id == 70999999 ? 70000000 : id + 1;
       }
-      await _adapter.zonedSchedule(
+      await _scheduleNotification(
         id: id,
         title: n.title,
         body: '截止时间 ${n.deadline}',
         scheduledDate: item.at,
         notificationDetails: _agendaDetails,
-        androidScheduleMode: AndroidScheduleMode.inexactAllowWhileIdle,
+        mode: scheduleMode,
         payload: 'qingsong:${n.id}',
       );
     }

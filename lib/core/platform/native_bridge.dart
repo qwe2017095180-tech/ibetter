@@ -40,6 +40,18 @@ class NativeBridge {
     await _invoke<void>('configureQingsongBackground', settings);
   }
 
+  Future<void> syncNativeDeadlineState({
+    required bool enabled,
+    required List<int> reminderMinutes,
+    required Map<String, String> scheduledDeadlines,
+  }) async {
+    await _invoke<void>('syncNativeDeadlineState', {
+      'deadlineReminderEnabled': enabled,
+      'deadlineReminderMinutes': reminderMinutes,
+      'dartScheduledDeadlines': scheduledDeadlines,
+    });
+  }
+
   Future<void> triggerQingsongBackgroundPoll() async {
     await _invoke<void>('triggerQingsongBackgroundPoll');
   }

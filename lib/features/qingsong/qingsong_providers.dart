@@ -40,6 +40,15 @@ QingsongApi _client(Ref ref, QingsongConfig c) {
   return QingsongAdaptiveClient(c, lan: lan);
 }
 
+Map<String, String> activeDeadlineMap(List<QingsongNotice> notices, {required bool enabled}) {
+  if (!enabled) return const {};
+  return {
+    for (final n in notices)
+      if (!n.isArchived && n.deadline != null && n.deadline!.trim().isNotEmpty)
+        n.id: n.deadline!.trim(),
+  };
+}
+
 Future<void> _deadlines(Ref ref, List<QingsongNotice> notices, QingsongConfig c) async {
   try {
     await ref
@@ -48,6 +57,13 @@ Future<void> _deadlines(Ref ref, List<QingsongNotice> notices, QingsongConfig c)
           notices,
           enabled: c.deadlineReminderEnabled,
           reminderMinutes: c.deadlineReminderMinutes,
+        );
+    await ref
+        .read(nativeBridgeProvider)
+        .syncNativeDeadlineState(
+          enabled: c.deadlineReminderEnabled,
+          reminderMinutes: c.deadlineReminderMinutes,
+          scheduledDeadlines: activeDeadlineMap(notices, enabled: c.deadlineReminderEnabled),
         );
   } catch (_) {
     // Missing notification permissions or a platform plugin must not undo a sync.
@@ -100,6 +116,9 @@ class QingsongConfigNotifier extends AsyncNotifier<QingsongConfig> {
         'backgroundSyncEnabled': c.useRelay && c.backgroundSyncEnabled,
         'realtimeEnabled': c.useRelay && c.realtimeForegroundService,
         'pushAlertEnabled': c.pushAlertEnabled,
+        'deadlineReminderEnabled': c.deadlineReminderEnabled,
+        'deadlineReminderMinutes': c.deadlineReminderMinutes,
+        'lastSnapshotAt': c.lastSnapshotAt,
         'lastEventId': c.lastRelayEventId,
         'notifiedPushIds': c.notifiedPushIds,
       });
@@ -424,6 +443,9 @@ class QingsongSyncController extends Notifier<QingsongSyncState> {
     acknowledge:ref.read(qingsongConfigProvider.notifier).acknowledge,
   );
 
+  static const _staleCatchUpWindowMs = 10 * 60 * 1000;
+  static const _realEpochThresholdMs = 1000000000000;
+
   Future<void> importBackground() async {
     final c = await ref.read(qingsongConfigProvider.future);
     if (!c.useRelay) return;
@@ -439,61 +461,118 @@ class QingsongSyncController extends Notifier<QingsongSyncState> {
     if (snapshot != null) await receive(snapshot, c, background: true);
   }
 
-  Future<void> receive(RelaySnapshot snapshot, QingsongConfig source, {bool background = false}) =>
-      _enqueue(() async {
-        if (!ref.mounted) return;
-        final c = await ref.read(qingsongConfigProvider.future);
-        if (!c.useRelay || c.relaySecret != source.relaySecret || c.relayUrl != source.relayUrl) {
-          return;
-        }
-        if (snapshot.serverTime <= c.lastSnapshotAt && c.lastSnapshotAt != 0) {
-          final ids = await _alerts(c, snapshot.pushAlerts);
-          if (ids.isNotEmpty || (!background && snapshot.lastEventId.isNotEmpty)) {
-            await ref
-                .read(qingsongConfigProvider.notifier)
-                .rememberPushIds(
-                  ids,
-                  cursor: background || snapshot.lastEventId.isEmpty ? null : snapshot.lastEventId,
-                );
-          }
-          return;
-        }
-        final result = await _service(_client(ref,c)).merge(snapshot);
-        await _finish(result, background ? mailboxTransport : relayTransport);
-      });
+  Future<void> catchUpMailbox() async {
+    final c = await ref.read(qingsongConfigProvider.future);
+    if (!c.useRelay) return;
+    final client = QingsongRelayClient(
+      secret: c.relaySecret,
+      relayUrl: c.relayUrl,
+      timeout: const Duration(seconds: 6),
+    );
+    final snapshot = await client.fetchMailboxSnapshots(
+      since: c.lastRelayEventId.isEmpty ? '12h' : c.lastRelayEventId,
+    );
+    if (!ref.mounted) return;
+    if (snapshot.hasSnapshot) {
+      await receive(snapshot, c, catchUp: true);
+    } else if (snapshot.lastEventId.isNotEmpty && snapshot.lastEventId != c.lastRelayEventId) {
+      await ref
+          .read(qingsongConfigProvider.notifier)
+          .rememberPushIds(const [], cursor: snapshot.lastEventId);
+    }
+  }
 
-  Future<List<String>> _alerts(QingsongConfig c, List<QingsongPushAlert> alerts) async {
+  Future<void> receive(
+    RelaySnapshot snapshot,
+    QingsongConfig source, {
+    bool background = false,
+    bool catchUp = false,
+  }) => _enqueue(() async {
+    if (!ref.mounted) return;
+    final c = await ref.read(qingsongConfigProvider.future);
+    if (!c.useRelay || c.relaySecret != source.relaySecret || c.relayUrl != source.relayUrl) {
+      return;
+    }
+    final isCatchUp = catchUp || snapshot.fromOfflineMailbox;
+    if (snapshot.serverTime <= c.lastSnapshotAt && c.lastSnapshotAt != 0) {
+      final ids = await _alerts(c, snapshot.pushAlerts, catchUp: isCatchUp);
+      final nextCursor =
+          (!background || c.lastRelayEventId.isEmpty) && snapshot.lastEventId.isNotEmpty
+          ? snapshot.lastEventId
+          : null;
+      if (ids.isNotEmpty || nextCursor != null) {
+        await ref
+            .read(qingsongConfigProvider.notifier)
+            .rememberPushIds(ids, cursor: nextCursor);
+      }
+      return;
+    }
+    final result = await _service(_client(ref, c)).merge(snapshot);
+    await _finish(
+      result,
+      background ? mailboxTransport : relayTransport,
+      catchUp: isCatchUp,
+    );
+  });
+
+  Future<List<String>> _alerts(
+    QingsongConfig c,
+    List<QingsongPushAlert> alerts, {
+    bool catchUp = false,
+  }) async {
+    if (!c.pushAlertEnabled || alerts.isEmpty) return const [];
     final sent = <String>[];
+    final seenInBatch = <String>{};
+    final claimed = <QingsongPushAlert>[];
     for (final alert in alerts) {
-      if (!c.pushAlertEnabled || c.notifiedPushIds.contains(alert.id) || sent.contains(alert.id)) {
+      if (c.notifiedPushIds.contains(alert.id) || !seenInBatch.add(alert.id)) {
         continue;
       }
       if (!await ref.read(nativeBridgeProvider).claimQingsongPush(alert.id, c.relaySecret)) {
         sent.add(alert.id);
         continue;
       }
-      try {
-        await ref
-            .read(notificationServiceProvider)
-            .showQingsongPushNotification(
-              id: 71000000 + agendaNotificationHash(alert.id) % 1000000,
-              title: alert.title,
-              body: alert.body,
-              payload: 'qingsong:${alert.noticeId ?? ''}',
-            );
+      claimed.add(alert);
+    }
+    if (claimed.isEmpty) return sent;
+
+    final nowMs = ref.read(nowProvider)().millisecondsSinceEpoch;
+    final deliverable = <QingsongPushAlert>[
+      for (final alert in claimed)
+        if (!catchUp ||
+            alert.timestamp == null ||
+            alert.timestamp! < _realEpochThresholdMs ||
+            nowMs - alert.timestamp! <= _staleCatchUpWindowMs)
+          alert,
+    ];
+    final notifyTarget = deliverable.isEmpty ? null : deliverable.last;
+    for (final alert in claimed) {
+      if (identical(alert, notifyTarget)) {
+        try {
+          await ref
+              .read(notificationServiceProvider)
+              .showQingsongPushNotification(
+                id: 71000000 + agendaNotificationHash(alert.id) % 1000000,
+                title: alert.title,
+                body: alert.body,
+                payload: 'qingsong:${alert.noticeId ?? ''}',
+              );
+          sent.add(alert.id);
+        } catch (_) {
+          // Platform notifications are optional.
+        }
+      } else {
         sent.add(alert.id);
-      } catch (_) {
-        // Platform notifications are optional.
       }
     }
     return sent;
   }
 
-  Future<void> _finish(SyncResult result, String transport) async {
+  Future<void> _finish(SyncResult result, String transport, {bool catchUp = false}) async {
     await ref.read(qingsongNoticesProvider.future);
     await ref.read(qingsongNoticesProvider.notifier).replaceFromSync(result.fetchedNotices);
     final c = await ref.read(qingsongConfigProvider.future);
-    final sent = await _alerts(c, result.pushAlerts);
+    final sent = await _alerts(c, result.pushAlerts, catchUp: catchUp || result.fromOfflineMailbox);
     await _deadlines(ref, result.fetchedNotices, c);
     final now = ref.read(nowProvider)().millisecondsSinceEpoch;
     await ref.read(qingsongConfigProvider.notifier).recordSnapshot(result, transport, now, sent);

@@ -54,6 +54,7 @@ abstract class UpdatePlatformAdapter {
   Future<InstallResult> installApk(String filePath);
   Future<Directory> getUpdatesCacheDir();
   Future<bool> openUrl(String url);
+  Future<bool> isOnWifi();
 }
 
 class MethodChannelUpdatePlatform implements UpdatePlatformAdapter {
@@ -111,6 +112,17 @@ class MethodChannelUpdatePlatform implements UpdatePlatformAdapter {
       return await _channel.invokeMethod<bool>('openUrl', {'url': url}) ?? false;
     } catch (e) {
       debugPrint('openUrl failed: $e');
+      return false;
+    }
+  }
+
+  @override
+  Future<bool> isOnWifi() async {
+    if (!isAndroid) return false;
+    try {
+      return await _channel.invokeMethod<bool>('isOnWifi') ?? false;
+    } catch (e) {
+      debugPrint('isOnWifi failed: $e');
       return false;
     }
   }
@@ -185,16 +197,30 @@ class UpdateService {
         _httpClientFactory = httpClientFactory ?? HttpClient.new,
         _fallbackMirrors = fallbackMirrors ?? UpdateConfig.fallbackMirrorPrefixes;
 
+  static const String readyManifestFileName = 'ready_release.json';
+  static const List<int> _apkMagicBytes = [0x50, 0x4B, 0x03, 0x04];
+
   final UpdatePlatformAdapter _platform;
   final HttpClient Function() _httpClientFactory;
   final int maxAttemptsPerSource;
   final Duration retryDelay;
   final Duration chunkTimeout;
   final List<String> _fallbackMirrors;
+  final Map<String, Future<String>> _activeDownloads = {};
+  final Map<String, List<void Function(int received, int total)>> _progressListeners = {};
+  final Map<String, List<void Function(String status)>> _statusListeners = {};
 
   bool get supportsInAppInstall => _platform.isAndroid;
 
+  Future<bool> isOnWifi() => _platform.isOnWifi();
+
   Future<AppVersion> getCurrentVersion() => _platform.getAppVersion();
+
+  String _safeFileName(String assetName) =>
+      assetName.replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_');
+
+  String _safeTagSegment(String tag) =>
+      tag.trim().replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_');
 
   /// Queries GitHub's latest release API for [config.repo], retrying once on transient failure.
   Future<UpdateCheckResult> checkForUpdate(UpdateConfig config) async {
@@ -305,74 +331,289 @@ class UpdateService {
     );
   }
 
+  /// Returns the local cached APK path for [release] if the file exists, is
+  /// non-empty, matches [ReleaseInfo.assetSizeBytes] (when positive), and
+  /// begins with the ZIP/APK magic bytes (`PK\x03\x04`). Corrupt or mismatched
+  /// files are cleaned up and `null` is returned.
+  Future<String?> getPreparedApkPath(ReleaseInfo release) async {
+    try {
+      final updatesDir = await _platform.getUpdatesCacheDir();
+      final safeName = _safeFileName(release.assetName);
+      final targetFile = File('${updatesDir.path}/$safeName');
+      final manifestFile = File('${updatesDir.path}/$readyManifestFileName');
+
+      // Guard against generic asset names (e.g. `app.apk`) left behind by another tag.
+      if (manifestFile.existsSync()) {
+        final manifest = _readReadyManifestSync(manifestFile);
+        final manifestTag = (manifest?['tag'] as String?)?.trim();
+        final manifestFileName = (manifest?['fileName'] as String?)?.trim();
+        if (manifestFileName == safeName &&
+            manifestTag != null &&
+            manifestTag.isNotEmpty &&
+            manifestTag != release.tagName) {
+          _deleteQuietlySync(targetFile);
+          _deleteQuietlySync(manifestFile);
+          return null;
+        }
+      }
+
+      if (!targetFile.existsSync()) return null;
+
+      final actualSize = targetFile.lengthSync();
+      if (actualSize < _apkMagicBytes.length) {
+        _deleteQuietlySync(targetFile);
+        _deleteReadyManifestIfMatchesSync(updatesDir, release.tagName, safeName);
+        return null;
+      }
+      if (release.assetSizeBytes > 0 && actualSize != release.assetSizeBytes) {
+        _deleteQuietlySync(targetFile);
+        _deleteReadyManifestIfMatchesSync(updatesDir, release.tagName, safeName);
+        return null;
+      }
+      if (!_hasValidApkMagicSync(targetFile)) {
+        _deleteQuietlySync(targetFile);
+        _deleteReadyManifestIfMatchesSync(updatesDir, release.tagName, safeName);
+        return null;
+      }
+
+      return targetFile.path;
+    } catch (e) {
+      debugPrint('getPreparedApkPath failed: $e');
+      return null;
+    }
+  }
+
+  /// Removes stale `.apk`, `.apk.part`, and expired `ready_release.json` files
+  /// under the updates cache directory that do not belong to [keepTag].
+  Future<void> cleanupStaleApks({String? keepTag}) async {
+    try {
+      final updatesDir = await _platform.getUpdatesCacheDir();
+      if (!updatesDir.existsSync()) return;
+
+      final normalizedKeepTag = keepTag?.trim();
+      final hasKeepTag = normalizedKeepTag != null && normalizedKeepTag.isNotEmpty;
+      final safeKeepTag = hasKeepTag ? _safeTagSegment(normalizedKeepTag) : null;
+
+      final manifestFile = File('${updatesDir.path}/$readyManifestFileName');
+      String? keepManifestFileName;
+      if (manifestFile.existsSync()) {
+        final manifest = _readReadyManifestSync(manifestFile);
+        final manifestTag = (manifest?['tag'] as String?)?.trim();
+        final manifestFileName = (manifest?['fileName'] as String?)?.trim();
+        if (hasKeepTag &&
+            manifestTag == normalizedKeepTag &&
+            manifestFileName != null &&
+            manifestFileName.isNotEmpty) {
+          keepManifestFileName = manifestFileName;
+        } else {
+          _deleteQuietlySync(manifestFile);
+        }
+      }
+
+      for (final entity in updatesDir.listSync()) {
+        if (entity is! File) continue;
+        final name = entity.uri.pathSegments.isNotEmpty ? entity.uri.pathSegments.last : '';
+        final lower = name.toLowerCase();
+        final isApk = lower.endsWith('.apk');
+        final isPart = lower.endsWith('.apk.part');
+        if (!isApk && !isPart) continue;
+
+        if (!hasKeepTag) {
+          _deleteQuietlySync(entity);
+          continue;
+        }
+
+        final shouldKeep = keepManifestFileName != null
+            ? name == keepManifestFileName
+            : (isApk &&
+                safeKeepTag != null &&
+                safeKeepTag.isNotEmpty &&
+                name.contains(safeKeepTag));
+        if (shouldKeep) continue;
+        _deleteQuietlySync(entity);
+      }
+    } catch (e) {
+      debugPrint('cleanupStaleApks failed: $e');
+    }
+  }
+
+  /// Silently downloads and verifies [release] in the background when on Wi-Fi.
+  /// Returns the verified local APK path, or `null` if skipped or failed.
+  Future<String?> prefetchRelease(
+    ReleaseInfo release,
+    UpdateConfig config, {
+    void Function(int received, int total)? onProgress,
+  }) async {
+    final existing = await getPreparedApkPath(release);
+    if (existing != null) {
+      final updatesDir = await _platform.getUpdatesCacheDir();
+      final safeName = _safeFileName(release.assetName);
+      final sizeBytes = File(existing).lengthSync();
+      _writeReadyManifestSync(updatesDir, release, safeName, sizeBytes);
+      await cleanupStaleApks(keepTag: release.tagName);
+      return existing;
+    }
+
+    if (!_platform.isAndroid || !config.autoPrefetchOnWifi) {
+      return null;
+    }
+    if (!await _platform.isOnWifi()) {
+      return null;
+    }
+
+    try {
+      await downloadApk(
+        release,
+        config,
+        onProgress: onProgress,
+      );
+      final verified = await getPreparedApkPath(release);
+      if (verified == null) {
+        await cleanupStaleApks();
+        return null;
+      }
+      final updatesDir = await _platform.getUpdatesCacheDir();
+      final safeName = _safeFileName(release.assetName);
+      final sizeBytes = File(verified).lengthSync();
+      _writeReadyManifestSync(updatesDir, release, safeName, sizeBytes);
+      await cleanupStaleApks(keepTag: release.tagName);
+      return verified;
+    } catch (e) {
+      debugPrint('Background APK prefetch failed for ${release.tagName}: $e');
+      try {
+        final updatesDir = await _platform.getUpdatesCacheDir();
+        final safeName = _safeFileName(release.assetName);
+        _deleteQuietlySync(File('${updatesDir.path}/$safeName'));
+        _deleteQuietlySync(File('${updatesDir.path}/$safeName.part'));
+        _deleteReadyManifestIfMatchesSync(updatesDir, release.tagName, safeName);
+      } catch (_) {}
+      return null;
+    }
+  }
+
   /// Downloads [release]'s APK into the app's `cache/updates/` folder with automatic
-  /// retry, HTTP Range resume, and automatic mirror fallback for GitHub URLs.
+  /// retry, HTTP Range resume, ZIP/APK magic verification, and automatic mirror
+  /// fallback for GitHub URLs.
   Future<String> downloadApk(
     ReleaseInfo release,
     UpdateConfig config, {
     void Function(int received, int total)? onProgress,
     void Function(String status)? onStatus,
-  }) async {
-    final updatesDir = await _platform.getUpdatesCacheDir();
-    // Clean older downloaded APKs to keep storage tidy.
-    await for (final entity in updatesDir.list()) {
-      if (entity is File && entity.path.toLowerCase().endsWith('.apk')) {
-        try {
-          await entity.delete();
-        } catch (_) {}
+  }) {
+    final tagKey = release.tagName;
+    if (onProgress != null) {
+      (_progressListeners[tagKey] ??= []).add(onProgress);
+    }
+    if (onStatus != null) {
+      (_statusListeners[tagKey] ??= []).add(onStatus);
+    }
+
+    final existing = _activeDownloads[tagKey];
+    if (existing != null) {
+      return existing;
+    }
+
+    final future = _performDownloadApk(release, config, tagKey);
+    _activeDownloads[tagKey] = future;
+    return future;
+  }
+
+  Future<String> _performDownloadApk(
+    ReleaseInfo release,
+    UpdateConfig config,
+    String tagKey,
+  ) async {
+    void emitProgress(int received, int total) {
+      final listeners = _progressListeners[tagKey];
+      if (listeners == null) return;
+      for (final cb in List<void Function(int, int)>.of(listeners)) {
+        cb(received, total);
       }
     }
 
-    final safeName = release.assetName.replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_');
-    final targetFile = File('${updatesDir.path}/$safeName');
-    final partFile = File('${targetFile.path}.part');
-
-    final prefixes = _buildCandidatePrefixes(release.apkUrl, config);
-    Object? lastError;
-
-    for (var sourceIdx = 0; sourceIdx < prefixes.length; sourceIdx++) {
-      final prefix = prefixes[sourceIdx];
-      final urlStr = UpdateConfig.applyMirrorPrefix(release.apkUrl, prefix);
-      final uri = Uri.parse(urlStr);
-
-      // Reset partial file when switching to a different host/mirror.
-      if (sourceIdx > 0) {
-        await _deleteQuietly(partFile);
-        final hostLabel = Uri.tryParse(prefix)?.host ?? prefix;
-        onStatus?.call(
-          prefix.isEmpty
-              ? '加速镜像受阻，正在尝试直连 GitHub…'
-              : '当前线路受阻，正在切换加速镜像（$hostLabel）…',
-        );
-      } else if (prefix.isNotEmpty) {
-        final hostLabel = Uri.tryParse(prefix)?.host ?? prefix;
-        onStatus?.call('正在通过加速镜像（$hostLabel）下载…');
+    void emitStatus(String status) {
+      final listeners = _statusListeners[tagKey];
+      if (listeners == null) return;
+      for (final cb in List<void Function(String)>.of(listeners)) {
+        cb(status);
       }
+    }
 
-      try {
-        await _downloadFromUriWithResume(
-          uri: uri,
-          partFile: partFile,
-          expectedSize: release.assetSizeBytes,
-          onProgress: onProgress,
-          onStatus: onStatus,
-        );
-        if (await targetFile.exists()) {
-          await targetFile.delete();
-        }
-        await partFile.rename(targetFile.path);
-        return targetFile.path;
-      } catch (e) {
-        lastError = e;
-        if (!_isRetryableNetworkError(e)) {
+    try {
+      final updatesDir = await _platform.getUpdatesCacheDir();
+      await cleanupStaleApks(keepTag: release.tagName);
+
+      final safeName = _safeFileName(release.assetName);
+      final targetFile = File('${updatesDir.path}/$safeName');
+      final partFile = File('${targetFile.path}.part');
+
+      final prefixes = _buildCandidatePrefixes(release.apkUrl, config);
+      Object? lastError;
+
+      for (var sourceIdx = 0; sourceIdx < prefixes.length; sourceIdx++) {
+        final prefix = prefixes[sourceIdx];
+        final urlStr = UpdateConfig.applyMirrorPrefix(release.apkUrl, prefix);
+        final uri = Uri.parse(urlStr);
+
+        // Reset partial file when switching to a different host/mirror.
+        if (sourceIdx > 0) {
           await _deleteQuietly(partFile);
-          rethrow;
+          final hostLabel = Uri.tryParse(prefix)?.host ?? prefix;
+          emitStatus(
+            prefix.isEmpty
+                ? '加速镜像受阻，正在尝试直连 GitHub…'
+                : '当前线路受阻，正在切换加速镜像（$hostLabel）…',
+          );
+        } else if (prefix.isNotEmpty) {
+          final hostLabel = Uri.tryParse(prefix)?.host ?? prefix;
+          emitStatus('正在通过加速镜像（$hostLabel）下载…');
+        }
+
+        try {
+          await _downloadFromUriWithResume(
+            uri: uri,
+            partFile: partFile,
+            expectedSize: release.assetSizeBytes,
+            onProgress: emitProgress,
+            onStatus: emitStatus,
+          );
+          if (!_hasValidApkMagicSync(partFile)) {
+            _deleteQuietlySync(partFile);
+            throw HttpException('镜像返回了非安装包内容（文件头校验失败），请切换其他镜像或直连重试', uri: uri);
+          }
+          if (release.assetSizeBytes > 0) {
+            final actualSize = partFile.lengthSync();
+            if (actualSize != release.assetSizeBytes) {
+              _deleteQuietlySync(partFile);
+              throw HttpException(
+                '安装包下载不完整（预期 ${release.assetSizeBytes} 字节，实际 $actualSize 字节），请重试',
+                uri: uri,
+              );
+            }
+          }
+          if (await targetFile.exists()) {
+            await targetFile.delete();
+          }
+          await partFile.rename(targetFile.path);
+          final finalSize = targetFile.lengthSync();
+          _writeReadyManifestSync(updatesDir, release, safeName, finalSize);
+          return targetFile.path;
+        } catch (e) {
+          lastError = e;
+          if (!_isRetryableNetworkError(e)) {
+            await _deleteQuietly(partFile);
+            rethrow;
+          }
         }
       }
-    }
 
-    await _deleteQuietly(partFile);
-    throw lastError ?? const HttpException('下载失败');
+      await _deleteQuietly(partFile);
+      throw lastError ?? const HttpException('下载失败');
+    } finally {
+      _activeDownloads.remove(tagKey);
+      _progressListeners.remove(tagKey);
+      _statusListeners.remove(tagKey);
+    }
   }
 
   List<String> _buildCandidatePrefixes(String rawUrl, UpdateConfig config) {
@@ -526,6 +767,75 @@ class UpdateService {
       return fallbackSize;
     }
     return resp.contentLength > 0 ? resp.contentLength : fallbackSize;
+  }
+
+  bool _hasValidApkMagicSync(File file) {
+    RandomAccessFile? raf;
+    try {
+      raf = file.openSync(mode: FileMode.read);
+      final header = raf.readSync(_apkMagicBytes.length);
+      if (header.length < _apkMagicBytes.length) return false;
+      for (var i = 0; i < _apkMagicBytes.length; i++) {
+        if (header[i] != _apkMagicBytes[i]) return false;
+      }
+      return true;
+    } catch (_) {
+      return false;
+    } finally {
+      try {
+        raf?.closeSync();
+      } catch (_) {}
+    }
+  }
+
+  Map<String, dynamic>? _readReadyManifestSync(File manifestFile) {
+    try {
+      final decoded = jsonDecode(manifestFile.readAsStringSync());
+      return decoded is Map<String, dynamic> ? decoded : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  void _writeReadyManifestSync(
+    Directory updatesDir,
+    ReleaseInfo release,
+    String fileName,
+    int sizeBytes,
+  ) {
+    try {
+      final manifestFile = File('${updatesDir.path}/$readyManifestFileName');
+      final payload = {
+        'tag': release.tagName,
+        'fileName': fileName,
+        'sizeBytes': sizeBytes,
+        'downloadedAt': DateTime.now().toUtc().toIso8601String(),
+      };
+      manifestFile.writeAsStringSync(jsonEncode(payload));
+    } catch (e) {
+      debugPrint('Failed to write $readyManifestFileName: $e');
+    }
+  }
+
+  void _deleteReadyManifestIfMatchesSync(
+    Directory updatesDir,
+    String tag,
+    String fileName,
+  ) {
+    final manifestFile = File('${updatesDir.path}/$readyManifestFileName');
+    if (!manifestFile.existsSync()) return;
+    final manifest = _readReadyManifestSync(manifestFile);
+    if (manifest == null ||
+        manifest['tag'] == tag ||
+        manifest['fileName'] == fileName) {
+      _deleteQuietlySync(manifestFile);
+    }
+  }
+
+  void _deleteQuietlySync(File file) {
+    try {
+      if (file.existsSync()) file.deleteSync();
+    } catch (_) {}
   }
 
   Future<void> _deleteQuietly(File file) async {

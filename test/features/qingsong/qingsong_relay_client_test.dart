@@ -77,9 +77,13 @@ class _Mailbox {
       expect(request.uri.queryParameters['poll'], '1');
       final since = request.uri.queryParameters['since'];
       expect(since, isNotNull);
-      final index = stored.indexWhere((e) => e['id'] == since);
-      for (final event in stored.skip(index + 1)) {
-        response.writeln(jsonEncode(event));
+      if (since == 'bad-cursor') {
+        response.statusCode = 400;
+      } else {
+        final index = stored.indexWhere((e) => e['id'] == since);
+        for (final event in stored.skip(index + 1)) {
+          response.writeln(jsonEncode(event));
+        }
       }
     } else {
       expect(path, '/${keys.phone2pcTopic}');
@@ -128,7 +132,7 @@ void main() {
 
   test('matches replies, sends one atomic sync and triggers remote organize', () async {
     expect((await relay.ping()).version, '1.4.0');
-    expect(box.requests.first['version'], '1.7.4');
+    expect(box.requests.first['version'], '1.7.5');
     final snapshot = await relay.syncAll(
       createItems: const [
         AgendaItem(id: 1, date: '2026-12-18', title: '实验报告', clientId: 'ib-a', minutesOfDay: 1080),
@@ -182,9 +186,13 @@ void main() {
       });
       final cached = await relay.fetchMailboxSnapshots();
       expect(cached.pushAlerts.single.title, '汇总');
+      expect(cached.pushAlerts.single.timestamp, 1);
       expect(cached.notices.single.title, '实验报告');
       expect(cached.lastEventId, 'e1');
       expect((await relay.fetchMailboxSnapshots(since: cached.lastEventId)).hasSnapshot, isFalse);
+      final recovered = await relay.fetchMailboxSnapshots(since: 'bad-cursor');
+      expect(recovered.hasSnapshot, isTrue);
+      expect(recovered.lastEventId, 'e1');
       final short = QingsongRelayClient(
         secret: secret,
         relayUrl: box.url,
@@ -220,5 +228,11 @@ void main() {
       (await QingsongAdaptiveClient(config.copyWith(connectionMode: 'relay')).ping()).protocol,
       2,
     );
+  });
+
+  test('empty mailbox catch-up does not persist relative 12h duration as event cursor', () async {
+    final empty = await relay.fetchMailboxSnapshots(since: '12h');
+    expect(empty.hasSnapshot, isFalse);
+    expect(empty.lastEventId, isEmpty);
   });
 }

@@ -1,9 +1,13 @@
 package com.ibetter.clone.ibetter
 
+import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import android.util.Log
 import androidx.core.content.FileProvider
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -116,6 +120,31 @@ class MainActivity : FlutterActivity() {
                         }
                     }
 
+                    "isOnWifi" -> {
+                        val isWifi = try {
+                            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                            if (cm == null) {
+                                false
+                            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                                val network = cm.activeNetwork
+                                val caps = if (network != null) cm.getNetworkCapabilities(network) else null
+                                caps != null &&
+                                    caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+                                    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                            } else {
+                                @Suppress("DEPRECATION")
+                                val info = cm.activeNetworkInfo
+                                @Suppress("DEPRECATION")
+                                info != null &&
+                                    info.isConnected &&
+                                    info.type == ConnectivityManager.TYPE_WIFI
+                            }
+                        } catch (_: Exception) {
+                            false
+                        }
+                        result.success(isWifi)
+                    }
+
                     else -> result.notImplemented()
                 }
             }
@@ -139,6 +168,12 @@ class MainActivity : FlutterActivity() {
                     }
                     "configureQingsongBackground" -> {
                         runCatching { QingsongBackgroundStore.configure(this, call.arguments as Map<*, *>) }
+                            .onFailure { Log.w("QingsongBridge", "configureQingsongBackground failed", it) }
+                        result.success(null)
+                    }
+                    "syncNativeDeadlineState" -> {
+                        runCatching { QingsongBackgroundStore.syncDartDeadlines(this, call.arguments as Map<*, *>) }
+                            .onFailure { Log.w("QingsongBridge", "syncNativeDeadlineState failed", it) }
                         result.success(null)
                     }
                     "triggerQingsongBackgroundPoll" -> {
@@ -176,8 +211,20 @@ class MainActivity : FlutterActivity() {
                     }.getOrDefault(false))
                     "openBatteryOptimizationSettings" -> result.success(runCatching {
                         if (Build.VERSION.SDK_INT >= 23) {
-                            startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
-                            true
+                            val direct = runCatching {
+                                startActivity(
+                                    Intent(
+                                        Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                                        Uri.parse("package:$packageName"),
+                                    ),
+                                )
+                                true
+                            }.getOrDefault(false)
+                            if (direct) true
+                            else {
+                                startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                                true
+                            }
                         } else false
                     }.getOrDefault(false))
                     "pickImage" -> {

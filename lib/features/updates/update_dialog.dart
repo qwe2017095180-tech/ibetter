@@ -1,3 +1,6 @@
+import 'dart:async';
+import 'dart:io';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -13,6 +16,7 @@ Future<void> showUpdateDialog(
   required ReleaseInfo release,
   required AppVersion currentVersion,
   bool allowIgnore = true,
+  String? preparedApkPath,
 }) {
   return showDialog<void>(
     context: context,
@@ -21,12 +25,14 @@ Future<void> showUpdateDialog(
       release: release,
       currentVersion: currentVersion,
       allowIgnore: allowIgnore,
+      preparedApkPath: preparedApkPath,
     ),
   );
 }
 
 enum _DownloadPhase {
   prompt,
+  prepared,
   downloading,
   awaitingPermission,
   readyToInstall,
@@ -38,11 +44,13 @@ class _UpdateDialog extends ConsumerStatefulWidget {
     required this.release,
     required this.currentVersion,
     required this.allowIgnore,
+    this.preparedApkPath,
   });
 
   final ReleaseInfo release;
   final AppVersion currentVersion;
   final bool allowIgnore;
+  final String? preparedApkPath;
 
   @override
   ConsumerState<_UpdateDialog> createState() => _UpdateDialogState();
@@ -52,9 +60,56 @@ class _UpdateDialogState extends ConsumerState<_UpdateDialog> {
   _DownloadPhase _phase = _DownloadPhase.prompt;
   int _receivedBytes = 0;
   int _totalBytes = 0;
+  int _preparedBytes = 0;
   String? _downloadedPath;
   String? _statusText;
   String? _errorText;
+
+  @override
+  void initState() {
+    super.initState();
+    final initialPath = widget.preparedApkPath;
+    if (initialPath != null && initialPath.isNotEmpty) {
+      _downloadedPath = initialPath;
+      _preparedBytes = _resolvePreparedBytes(initialPath);
+      _phase = _DownloadPhase.prepared;
+    } else {
+      final prefetch = ref.read(updatePrefetchProvider);
+      if (prefetch.isReady && prefetch.release?.tagName == widget.release.tagName) {
+        _downloadedPath = prefetch.preparedApkPath;
+        _preparedBytes = prefetch.totalBytes > 0
+            ? prefetch.totalBytes
+            : _resolvePreparedBytes(prefetch.preparedApkPath);
+        _phase = _DownloadPhase.prepared;
+      } else {
+        unawaited(_detectPreparedApk());
+      }
+    }
+  }
+
+  int _resolvePreparedBytes(String? path) {
+    if (widget.release.assetSizeBytes > 0) return widget.release.assetSizeBytes;
+    if (path == null || path.isEmpty) return 0;
+    try {
+      final file = File(path);
+      return file.existsSync() ? file.lengthSync() : 0;
+    } catch (_) {
+      return 0;
+    }
+  }
+
+  Future<void> _detectPreparedApk() async {
+    final service = ref.read(updateServiceProvider);
+    final path = await service.getPreparedApkPath(widget.release);
+    if (!mounted || path == null || _phase != _DownloadPhase.prompt) return;
+
+    final sizeBytes = _resolvePreparedBytes(path);
+    setState(() {
+      _downloadedPath = path;
+      _preparedBytes = sizeBytes;
+      _phase = _DownloadPhase.prepared;
+    });
+  }
 
   String _formatBytes(int bytes) {
     if (bytes <= 0) return '0 B';
@@ -62,6 +117,28 @@ class _UpdateDialogState extends ConsumerState<_UpdateDialog> {
       return '${(bytes / 1024).toStringAsFixed(0)} KB';
     }
     return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+  }
+
+  String _preparedBannerText() {
+    final bytes = _preparedBytes > 0 ? _preparedBytes : widget.release.assetSizeBytes;
+    if (bytes > 0) {
+      return '✓ 安装包已在后台下载并校验完成（约 ${_formatBytes(bytes)}），点下方按钮直接安装';
+    }
+    return '✓ 安装包已在后台下载并校验完成，点下方按钮直接安装';
+  }
+
+  Future<void> _installPreparedOrDownload() async {
+    final service = ref.read(updateServiceProvider);
+    final verifiedPath = await service.getPreparedApkPath(widget.release);
+    if (!mounted) return;
+    if (verifiedPath == null) {
+      _downloadedPath = null;
+      ref.read(updatePrefetchProvider.notifier).clear();
+      await _startDownloadAndInstall();
+      return;
+    }
+    _downloadedPath = verifiedPath;
+    await _triggerInstall();
   }
 
   Future<void> _startDownloadAndInstall({UpdateConfig? overrideConfig}) async {
@@ -95,6 +172,15 @@ class _UpdateDialogState extends ConsumerState<_UpdateDialog> {
       );
       if (!mounted) return;
       _downloadedPath = path;
+      final verifiedPath = await service.getPreparedApkPath(widget.release);
+      if (!mounted) return;
+      if (verifiedPath != null) {
+        ref.read(updatePrefetchProvider.notifier).markReady(
+              release: widget.release,
+              currentVersion: widget.currentVersion,
+              preparedApkPath: verifiedPath,
+            );
+      }
       await _triggerInstall();
     } catch (e) {
       if (!mounted) return;
@@ -156,6 +242,18 @@ class _UpdateDialogState extends ConsumerState<_UpdateDialog> {
 
   @override
   Widget build(BuildContext context) {
+    ref.listen<UpdatePrefetchState>(updatePrefetchProvider, (_, next) {
+      if (_phase == _DownloadPhase.prompt &&
+          next.isReady &&
+          next.release?.tagName == widget.release.tagName) {
+        setState(() {
+          _downloadedPath = next.preparedApkPath;
+          _preparedBytes = next.totalBytes > 0 ? next.totalBytes : widget.release.assetSizeBytes;
+          _phase = _DownloadPhase.prepared;
+        });
+      }
+    });
+
     final release = widget.release;
     final config = ref.watch(updateConfigProvider).asData?.value ?? const UpdateConfig();
     final currentMirror = UpdateConfig.normalizeMirrorPrefix(config.mirrorPrefix);
@@ -166,11 +264,17 @@ class _UpdateDialogState extends ConsumerState<_UpdateDialog> {
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
       title: Row(
         children: [
-          const Icon(Icons.system_update, color: AppColors.primary, size: 26),
+          Icon(
+            _phase == _DownloadPhase.prepared ? Icons.check_circle : Icons.system_update,
+            color: _phase == _DownloadPhase.prepared ? AppColors.done : AppColors.primary,
+            size: 26,
+          ),
           const SizedBox(width: 8),
           Expanded(
             child: Text(
-              '发现新版本 ${release.tagName}',
+              _phase == _DownloadPhase.prepared
+                  ? '新版本 ${release.tagName} 已就绪'
+                  : '发现新版本 ${release.tagName}',
               style: const TextStyle(
                 fontSize: 19,
                 fontWeight: FontWeight.w600,
@@ -191,12 +295,35 @@ class _UpdateDialogState extends ConsumerState<_UpdateDialog> {
               '${release.assetSizeBytes > 0 ? ' · 安装包 ${_formatBytes(release.assetSizeBytes)}' : ''}',
               style: const TextStyle(fontSize: 13, color: AppColors.textSecondary),
             ),
-            const SizedBox(height: 4),
-            Text(
-              '下载线路：${currentMirror.isEmpty ? '直连 GitHub' : (Uri.tryParse(currentMirror)?.host ?? currentMirror)}',
-              key: const ValueKey('update_current_mirror_label'),
-              style: const TextStyle(fontSize: 12, color: AppColors.primary),
-            ),
+            if (_phase != _DownloadPhase.prepared) ...[
+              const SizedBox(height: 4),
+              Text(
+                '下载线路：${currentMirror.isEmpty ? '直连 GitHub' : (Uri.tryParse(currentMirror)?.host ?? currentMirror)}',
+                key: const ValueKey('update_current_mirror_label'),
+                style: const TextStyle(fontSize: 12, color: AppColors.primary),
+              ),
+            ],
+            if (_phase == _DownloadPhase.prepared) ...[
+              const SizedBox(height: 10),
+              Container(
+                key: const ValueKey('update_prepared_banner'),
+                width: double.infinity,
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                decoration: BoxDecoration(
+                  color: AppColors.done.withValues(alpha: 0.10),
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Text(
+                  _preparedBannerText(),
+                  style: const TextStyle(
+                    fontSize: 13,
+                    color: AppColors.done,
+                    fontWeight: FontWeight.w500,
+                    height: 1.4,
+                  ),
+                ),
+              ),
+            ],
             const SizedBox(height: 12),
             Container(
               width: double.infinity,
@@ -328,6 +455,25 @@ class _UpdateDialogState extends ConsumerState<_UpdateDialog> {
             onPressed: _startDownloadAndInstall,
             style: FilledButton.styleFrom(backgroundColor: AppColors.done),
             child: const Text('立即更新'),
+          ),
+        ];
+
+      case _DownloadPhase.prepared:
+        return [
+          if (widget.allowIgnore)
+            TextButton(
+              onPressed: _ignoreVersion,
+              child: const Text('忽略此版本', style: TextStyle(color: AppColors.textSecondary)),
+            ),
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: const Text('稍后再说'),
+          ),
+          FilledButton(
+            key: const ValueKey('update_install_prepared_btn'),
+            onPressed: _installPreparedOrDownload,
+            style: FilledButton.styleFrom(backgroundColor: AppColors.done),
+            child: const Text('立即安装更新'),
           ),
         ];
 

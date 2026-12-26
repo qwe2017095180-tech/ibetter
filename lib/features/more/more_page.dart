@@ -190,12 +190,33 @@ class _MorePageState extends ConsumerState<MorePage> {
 
   Future<void> _checkUpdate() async {
     if (_checking) return;
+
+    final service = ref.read(updateServiceProvider);
+    final prefetch = ref.read(updatePrefetchProvider);
+    if (prefetch.isReady && prefetch.release != null) {
+      final preparedPath = await service.getPreparedApkPath(prefetch.release!);
+      if (!mounted) return;
+      if (preparedPath != null) {
+        final currentVersion = prefetch.currentVersion ??
+            (ref.read(currentAppVersionProvider).asData?.value ?? AppVersion.fallback);
+        await showUpdateDialog(
+          context,
+          release: prefetch.release!,
+          currentVersion: currentVersion,
+          allowIgnore: false,
+          preparedApkPath: preparedPath,
+        );
+        return;
+      }
+      ref.read(updatePrefetchProvider.notifier).clear();
+    }
+
     setState(() => _checking = true);
     late final UpdateConfig config;
     late final UpdateCheckResult result;
     try {
       config = await ref.read(updateConfigProvider.future);
-      result = await ref.read(updateServiceProvider).checkForUpdate(config);
+      result = await service.checkForUpdate(config);
     } finally {
       if (mounted) setState(() => _checking = false);
     }
@@ -203,13 +224,27 @@ class _MorePageState extends ConsumerState<MorePage> {
 
     switch (result.status) {
       case UpdateCheckStatus.updateAvailable:
+        final release = result.release!;
+        final preparedPath = await service.getPreparedApkPath(release);
+        if (!mounted) return;
+        if (preparedPath != null) {
+          ref.read(updatePrefetchProvider.notifier).markReady(
+                release: release,
+                currentVersion: result.currentVersion,
+                preparedApkPath: preparedPath,
+              );
+        }
         await showUpdateDialog(
           context,
-          release: result.release!,
+          release: release,
           currentVersion: result.currentVersion,
           allowIgnore: false,
+          preparedApkPath: preparedPath,
         );
       case UpdateCheckStatus.upToDate:
+        await service.cleanupStaleApks();
+        if (!mounted) return;
+        ref.read(updatePrefetchProvider.notifier).clear();
         _showSnack(result.message ?? '当前已是最新版本');
       case UpdateCheckStatus.notConfigured:
         _showSnack(result.message ?? '请先配置 GitHub 仓库');
@@ -360,6 +395,7 @@ class _MorePageState extends ConsumerState<MorePage> {
   Widget build(BuildContext context) {
     final version = ref.watch(currentAppVersionProvider).asData?.value ?? AppVersion.fallback;
     final config = ref.watch(updateConfigProvider).asData?.value ?? const UpdateConfig();
+    final prefetch = ref.watch(updatePrefetchProvider);
     final qsConfig = ref.watch(qingsongConfigProvider).asData?.value ?? const QingsongConfig();
     final qsSync = ref.watch(qingsongSyncProvider);
     final settings = ref.read(qingsongConfigProvider.notifier);
@@ -635,16 +671,39 @@ class _MorePageState extends ConsumerState<MorePage> {
                   key: const ValueKey('more_check_update_row'),
                   icon: Icons.system_update_outlined,
                   title: '检查更新',
+                  subtitle: prefetch.isReady
+                      ? '新版本已下载完成，点击立即安装'
+                      : (prefetch.status == UpdatePrefetchStatus.downloading &&
+                              prefetch.release != null
+                          ? '正在后台预下载 ${prefetch.release!.tagName}…'
+                          : null),
                   trailing: _checking
                       ? const SizedBox(
                           width: 20,
                           height: 20,
                           child: CircularProgressIndicator(strokeWidth: 2),
                         )
-                      : Text(
-                          version.displayName,
-                          style: const TextStyle(color: AppColors.primary, fontSize: 14),
-                        ),
+                      : prefetch.isReady
+                          ? Container(
+                              key: const ValueKey('more_update_ready_badge'),
+                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                              decoration: BoxDecoration(
+                                color: AppColors.done.withValues(alpha: 0.12),
+                                borderRadius: BorderRadius.circular(12),
+                              ),
+                              child: Text(
+                                '${prefetch.release!.tagName} 已就绪',
+                                style: const TextStyle(
+                                  color: AppColors.done,
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            )
+                          : Text(
+                              version.displayName,
+                              style: const TextStyle(color: AppColors.primary, fontSize: 14),
+                            ),
                   onTap: _checking ? null : _checkUpdate,
                 ),
                 const Divider(height: 1, thickness: 1, color: AppColors.divider),
@@ -658,6 +717,21 @@ class _MorePageState extends ConsumerState<MorePage> {
                   ),
                   onTap: () =>
                       ref.read(updateConfigProvider.notifier).setAutoCheck(!config.autoCheck),
+                ),
+                const Divider(height: 1, thickness: 1, color: AppColors.divider),
+                _MoreRow(
+                  key: const ValueKey('more_auto_prefetch_row'),
+                  icon: Icons.cloud_outlined,
+                  title: 'Wi-Fi 下后台预下载更新',
+                  subtitle: '新版本在后台悄悄下好，点击即可秒装',
+                  trailing: Switch(
+                    value: config.autoPrefetchOnWifi,
+                    onChanged: (v) =>
+                        ref.read(updateConfigProvider.notifier).setAutoPrefetchOnWifi(v),
+                  ),
+                  onTap: () => ref
+                      .read(updateConfigProvider.notifier)
+                      .setAutoPrefetchOnWifi(!config.autoPrefetchOnWifi),
                 ),
                 const Divider(height: 1, thickness: 1, color: AppColors.divider),
                 _MoreRow(

@@ -71,16 +71,34 @@ class _IBetterAppState extends ConsumerState<IBetterApp> with WidgetsBindingObse
       unawaited(ref.read(routerProvider).push<void>(Routes.qingsongBoard));
     }
     if (!mounted || current != _generation) return;
-    await ref.read(qingsongConfigProvider.notifier).configureNative(c);
-    if (!mounted || current != _generation || !c.useRelay) return;
-    try {
-      await ref.read(qingsongSyncProvider.notifier).importBackground();
-    } catch (_) {
-      // A malformed native cache must not prevent an online refresh.
+    if (c.useRelay) {
+      try {
+        await ref.read(qingsongSyncProvider.notifier).importBackground();
+      } catch (_) {
+        // A malformed native cache must not prevent an online refresh.
+      }
+      if (!mounted || current != _generation || !_active) return;
     }
-    if (!mounted || current != _generation) return;
+    final afterImport = await ref.read(qingsongConfigProvider.future);
+    if (!mounted || current != _generation || !_active) return;
+    await ref.read(qingsongConfigProvider.notifier).configureNative(afterImport);
+    if (!mounted || current != _generation || !afterImport.useRelay) return;
+    try {
+      await ref.read(qingsongSyncProvider.notifier).catchUpMailbox();
+    } catch (_) {
+      // Transient network issues must not block live listener or local sync.
+    }
+    if (!mounted || current != _generation || !_active) return;
+    final latest = await ref.read(qingsongConfigProvider.future);
+    if (!mounted || current != _generation || !_active) return;
+    if (latest.lastRelayEventId != afterImport.lastRelayEventId ||
+        latest.lastSnapshotAt != afterImport.lastSnapshotAt ||
+        latest.notifiedPushIds.length != afterImport.notifiedPushIds.length) {
+      await ref.read(qingsongConfigProvider.notifier).configureNative(latest);
+      if (!mounted || current != _generation || !_active) return;
+    }
     _listen(current);
-    if (initial && c.autoSync) {
+    if (initial && latest.autoSync) {
       unawaited(ref.read(qingsongSyncProvider.notifier).sync(silent: true));
     }
   }
@@ -91,7 +109,7 @@ class _IBetterAppState extends ConsumerState<IBetterApp> with WidgetsBindingObse
     if (c == null || !c.useRelay) return;
     final client = QingsongRelayClient(secret: c.relaySecret, relayUrl: c.relayUrl);
     _live = client
-        .watchLiveEvents(since: c.lastRelayEventId.isEmpty ? '12h' : c.lastRelayEventId)
+        .watchLiveEvents(since: c.lastRelayEventId.isEmpty ? null : c.lastRelayEventId)
         .listen(
           (snapshot) async {
             if (!mounted || current != _generation) return;

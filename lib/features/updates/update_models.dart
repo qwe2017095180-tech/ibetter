@@ -164,6 +164,7 @@ class UpdateConfig {
     this.repo = defaultRepo,
     this.mirrorPrefix = defaultMirrorPrefix,
     this.autoCheck = true,
+    this.autoPrefetchOnWifi = true,
     this.ignoredTag,
   });
 
@@ -201,6 +202,9 @@ class UpdateConfig {
   /// Whether to check silently on app launch.
   final bool autoCheck;
 
+  /// Whether to silently pre-download APK updates in the background on Wi-Fi.
+  final bool autoPrefetchOnWifi;
+
   /// Release tag the user chose to ignore for startup prompts.
   final String? ignoredTag;
 
@@ -235,6 +239,7 @@ class UpdateConfig {
     String? repo,
     String? mirrorPrefix,
     bool? autoCheck,
+    bool? autoPrefetchOnWifi,
     String? ignoredTag,
     bool clearIgnoredTag = false,
   }) =>
@@ -242,6 +247,7 @@ class UpdateConfig {
         repo: repo ?? this.repo,
         mirrorPrefix: mirrorPrefix ?? this.mirrorPrefix,
         autoCheck: autoCheck ?? this.autoCheck,
+        autoPrefetchOnWifi: autoPrefetchOnWifi ?? this.autoPrefetchOnWifi,
         ignoredTag: clearIgnoredTag ? null : (ignoredTag ?? this.ignoredTag),
       );
 
@@ -252,6 +258,7 @@ class UpdateConfig {
         'mirrorPrefix': mirrorPrefix,
         'mirrorSchemaVersion': _currentMirrorSchemaVersion,
         'autoCheck': autoCheck,
+        'autoPrefetchOnWifi': autoPrefetchOnWifi,
         'ignoredTag': ignoredTag,
       };
 
@@ -278,6 +285,7 @@ class UpdateConfig {
       repo: (savedRepo != null && savedRepo.isNotEmpty) ? savedRepo : defaultRepo,
       mirrorPrefix: resolvedMirror,
       autoCheck: json['autoCheck'] as bool? ?? true,
+      autoPrefetchOnWifi: json['autoPrefetchOnWifi'] as bool? ?? true,
       ignoredTag: json['ignoredTag'] as String?,
     );
   }

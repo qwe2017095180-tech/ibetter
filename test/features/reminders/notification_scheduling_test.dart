@@ -1,4 +1,5 @@
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart' show PlatformException;
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -43,8 +44,11 @@ class FakeNotificationSchedulerAdapter implements NotificationSchedulerAdapter {
   InitializationSettings? lastInitSettings;
   final List<AndroidNotificationChannel> createdChannels = [];
   bool androidPermissionResult = true;
+  bool canScheduleExactResult = true;
+  bool throwPlatformExceptionOnExact = false;
   bool darwinPermissionResult = true;
   int androidPermissionCalls = 0;
+  int exactPermissionCheckCalls = 0;
   int darwinPermissionCalls = 0;
 
   final List<ScheduledCall> scheduledCalls = [];
@@ -73,6 +77,12 @@ class FakeNotificationSchedulerAdapter implements NotificationSchedulerAdapter {
   }
 
   @override
+  Future<bool> canScheduleExactNotifications() async {
+    exactPermissionCheckCalls++;
+    return canScheduleExactResult;
+  }
+
+  @override
   Future<bool> requestDarwinPermissions({
     required bool alert,
     required bool badge,
@@ -93,6 +103,10 @@ class FakeNotificationSchedulerAdapter implements NotificationSchedulerAdapter {
     DateTimeComponents? matchDateTimeComponents,
     String? payload,
   }) async {
+    if (throwPlatformExceptionOnExact &&
+        androidScheduleMode == AndroidScheduleMode.exactAllowWhileIdle) {
+      throw PlatformException(code: 'exact_alarms_not_permitted');
+    }
     scheduledCalls.add(
       ScheduledCall(
         id: id,
@@ -291,7 +305,7 @@ void main() {
       expect(adapter.pending.keys, [507]);
     });
 
-    test('syncHabit schedules daily and per-weekday reminders with fallback body and inexact mode', () async {
+    test('syncHabit schedules daily and per-weekday reminders with fallback body and exact mode when permitted', () async {
       final habit = _makeHabit(id: 2, name: '阅读', motto: '');
       // Mon(1) + Wed(3) + Fri(5) = 0x2A
       const mwfMask = (1 << 1) | (1 << 3) | (1 << 5);
@@ -329,15 +343,36 @@ void main() {
       expect(dailyCall.title, '阅读');
       expect(dailyCall.body, '该打卡啦！');
       expect(dailyCall.payload, 'habit:2');
-      expect(dailyCall.androidScheduleMode, AndroidScheduleMode.inexactAllowWhileIdle);
+      expect(dailyCall.androidScheduleMode, AndroidScheduleMode.exactAllowWhileIdle);
       expect(dailyCall.matchDateTimeComponents, DateTimeComponents.time);
       expect(dailyCall.scheduledDate, tz.TZDateTime.utc(2026, 11, 24, 9, 0));
 
       for (final weekdayCall in adapter.scheduledCalls.skip(1)) {
         expect(weekdayCall.matchDateTimeComponents, DateTimeComponents.dayOfWeekAndTime);
-        expect(weekdayCall.androidScheduleMode, AndroidScheduleMode.inexactAllowWhileIdle);
+        expect(weekdayCall.androidScheduleMode, AndroidScheduleMode.exactAllowWhileIdle);
         expect(weekdayCall.payload, 'habit:2');
       }
+    });
+
+    test('syncHabit and showTestNotification fall back to inexactAllowWhileIdle when exact alarms are denied or throw', () async {
+      adapter.canScheduleExactResult = false;
+      final habit = _makeHabit(id: 3, name: '喝水');
+      await service.syncHabit(habit, const [
+        Reminder(id: 20, habitId: 3, minutesOfDay: 9 * 60, weekdaysMask: allWeekdaysMask, enabled: true),
+      ]);
+      expect(adapter.scheduledCalls.single.androidScheduleMode, AndroidScheduleMode.inexactAllowWhileIdle);
+
+      adapter.scheduledCalls.clear();
+      adapter.canScheduleExactResult = true;
+      adapter.throwPlatformExceptionOnExact = true;
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      try {
+        expect(await service.showTestNotification(), isTrue);
+      } finally {
+        debugDefaultTargetPlatformOverride = null;
+      }
+      expect(adapter.scheduledCalls.single.id, testNotificationId);
+      expect(adapter.scheduledCalls.single.androidScheduleMode, AndroidScheduleMode.inexactAllowWhileIdle);
     });
 
     test('resyncAll syncs active habits, clears paused habits, and cancels orphans', () async {

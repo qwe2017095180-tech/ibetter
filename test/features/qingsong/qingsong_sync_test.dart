@@ -20,6 +20,9 @@ import 'package:ibetter/features/qingsong/qingsong_client.dart';
 import 'package:ibetter/features/qingsong/qingsong_sync_service.dart';
 
 class _CacheBridge extends NativeBridge {
+  final claimedIds = <String>[];
+  Map<String, String> lastNativeDeadlines = const {};
+
   @override
   Future<Map<String, dynamic>?> readBackgroundNoticesCache() async => {
     'updatedAt': 101,
@@ -29,6 +32,22 @@ class _CacheBridge extends NativeBridge {
       {'id': 'x', 'title': '后台日程', 'deadline': '2026-12-20'},
     ],
   };
+
+  @override
+  Future<bool> claimQingsongPush(String id, String secret) async {
+    if (claimedIds.contains(id)) return false;
+    claimedIds.add(id);
+    return true;
+  }
+
+  @override
+  Future<void> syncNativeDeadlineState({
+    required bool enabled,
+    required List<int> reminderMinutes,
+    required Map<String, String> scheduledDeadlines,
+  }) async {
+    lastNativeDeadlines = Map.of(scheduledDeadlines);
+  }
 }
 
 class _Notifications extends NoopNotificationService {
@@ -181,11 +200,12 @@ void main() {
     test('merges native snapshots and deduplicates foreground alerts', () async {
       const config = QingsongConfig(relaySecret: 'QingsongTestVectorSecret20261217');
       final notifications = _Notifications();
+      final bridge = _CacheBridge();
       final cache = MemoryQingsongNoticeCacheStore();
       final container = ProviderContainer(
         overrides: [
           databaseProvider.overrideWithValue(db),
-          nativeBridgeProvider.overrideWithValue(_CacheBridge()),
+          nativeBridgeProvider.overrideWithValue(bridge),
           notificationServiceProvider.overrideWithValue(notifications),
           qingsongConfigStoreProvider.overrideWithValue(InMemoryQingsongConfigStore(config)),
           qingsongNoticeCacheStoreProvider.overrideWithValue(cache),
@@ -197,6 +217,7 @@ void main() {
       expect((await repo.getAll()).single.title, '后台日程');
       expect((await container.read(qingsongNoticesProvider.future)).single.id, 'x');
       expect(notifications.planned, ['x']);
+      expect(bridge.lastNativeDeadlines, {'x': '2026-12-20'});
       const snapshot = RelaySnapshot(
         notices: [QingsongNotice(id: 'x', title: '最新日程', deadline: '2026-12-20')],
         serverTime: 102,
@@ -220,6 +241,64 @@ void main() {
           .change((c) => c.copyWith(connectionMode: 'lan'));
       await controller.receive(const RelaySnapshot(notices: [], serverTime: 103), config);
       expect((await repo.getAll()).single.title, '最新日程');
+    });
+
+    test('suppresses stale catch-up backlog alerts and coalesces bursts on app open', () async {
+      final now = DateTime(2026, 12, 26, 21, 0);
+      final nowMs = now.millisecondsSinceEpoch;
+      const config = QingsongConfig(relaySecret: 'QingsongTestVectorSecret20261217');
+      final notifications = _Notifications();
+      final bridge = _CacheBridge();
+      final container = ProviderContainer(
+        overrides: [
+          databaseProvider.overrideWithValue(db),
+          nowProvider.overrideWithValue(() => now),
+          nativeBridgeProvider.overrideWithValue(bridge),
+          notificationServiceProvider.overrideWithValue(notifications),
+          qingsongConfigStoreProvider.overrideWithValue(InMemoryQingsongConfigStore(config)),
+          qingsongNoticeCacheStoreProvider.overrideWithValue(MemoryQingsongNoticeCacheStore()),
+        ],
+      );
+      addTearDown(container.dispose);
+      final controller = container.read(qingsongSyncProvider.notifier);
+
+      // Historical backlog (3h ago & 1h ago) must be silently claimed without popping notifications.
+      await controller.receive(
+        RelaySnapshot(
+          notices: const [QingsongNotice(id: 'n1', title: '作业', deadline: '2026-12-27')],
+          serverTime: nowMs - 3600 * 1000,
+          lastEventId: 'ev-old',
+          fromOfflineMailbox: true,
+          pushAlerts: [
+            QingsongPushAlert('old-1', '早间汇总', '', null, timestamp: nowMs - 3 * 3600 * 1000),
+            QingsongPushAlert('old-2', '午间新日程', '', 'n1', timestamp: nowMs - 3600 * 1000),
+          ],
+        ),
+        config,
+        catchUp: true,
+      );
+      expect(notifications.alerts, isEmpty);
+      expect(bridge.claimedIds, ['old-1', 'old-2']);
+      final afterOld = await container.read(qingsongConfigProvider.future);
+      expect(afterOld.notifiedPushIds, containsAll(['old-1', 'old-2']));
+
+      // Multiple fresh pushes in one batch coalesce to at most the latest 1 popup while claiming all.
+      await controller.receive(
+        RelaySnapshot(
+          notices: const [QingsongNotice(id: 'n1', title: '作业', deadline: '2026-12-27')],
+          serverTime: nowMs - 60 * 1000,
+          lastEventId: 'ev-fresh',
+          fromOfflineMailbox: true,
+          pushAlerts: [
+            QingsongPushAlert('fresh-1', '新日程 1', '', 'n1', timestamp: nowMs - 2 * 60 * 1000),
+            QingsongPushAlert('fresh-2', '新日程 2', '', 'n1', timestamp: nowMs - 60 * 1000),
+          ],
+        ),
+        config,
+        catchUp: true,
+      );
+      expect(notifications.alerts, ['新日程 2']);
+      expect(bridge.claimedIds, containsAll(['fresh-1', 'fresh-2']));
     });
 
     test('pushes new local item, pulls remote notice, and syncs status bidirectionally', () async {

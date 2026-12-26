@@ -7,6 +7,7 @@ import android.app.job.JobService
 import android.content.ComponentName
 import android.content.Context
 import android.net.Uri
+import android.util.Log
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
@@ -21,36 +22,75 @@ internal class QingsongMailbox(private val context: Context) {
         connection?.let { request -> thread { runCatching { request.disconnect() } } }
     }
 
-    fun read(live: Boolean) {
+    fun read(
+        live: Boolean,
+        connectTimeoutMs: Int = 10000,
+        readTimeoutMs: Int = if (live) 90000 else 15000,
+    ): Boolean {
         val prefs = QingsongBackgroundStore.prefs(context)
-        val secret = prefs.getString("relaySecret", null)?.takeIf { it.isNotBlank() } ?: return
-        val url = prefs.getString("relayUrl", null) ?: return
+        val secret = prefs.getString("relaySecret", null)?.takeIf { it.isNotBlank() } ?: return true
+        val url = prefs.getString("relayUrl", null)?.takeIf { it.isNotBlank() } ?: return true
         val material = QingsongRelayCrypto.deriveRelayMaterial(secret)
-        val since = Uri.encode(prefs.getString("lastEventId", null)?.takeIf { it.isNotBlank() } ?: "12h")
+        val storedCursor = prefs.getString("lastEventId", null)?.trim().orEmpty()
+        val firstSince = storedCursor.takeIf { it.isNotEmpty() } ?: "12h"
+        val status = readOnce(live, material, secret, url, firstSince, connectTimeoutMs, readTimeoutMs)
+        if (status == 400 && storedCursor.isNotEmpty() && !stopped) {
+            QingsongBackgroundStore.clearEventCursor(context, secret, url)
+            val retryStatus = readOnce(live, material, secret, url, "12h", connectTimeoutMs, readTimeoutMs)
+            return retryStatus in 200..299 || retryStatus == 429
+        }
+        return status in 200..299 || status == 429
+    }
+
+    private fun readOnce(
+        live: Boolean,
+        material: QingsongRelayCrypto.Material,
+        secret: String,
+        url: String,
+        sinceValue: String,
+        connectTimeoutMs: Int,
+        readTimeoutMs: Int,
+    ): Int {
+        val since = Uri.encode(sinceValue)
         val path = if (live) "sse?since=$since" else "json?poll=1&since=$since"
         val request = URL("$url/${material.pc2phoneTopic}/$path").openConnection() as HttpURLConnection
-        request.connectTimeout = 10000
-        request.readTimeout = if (live) 90000 else 15000
+        request.connectTimeout = connectTimeoutMs
+        request.readTimeout = readTimeoutMs
         request.useCaches = false
+        request.setRequestProperty("Accept-Encoding", "identity")
+        request.setRequestProperty("Cache-Control", "no-cache")
+        if (live) request.setRequestProperty("Accept", "text/event-stream")
         connection = request
         try {
-            if (stopped || request.responseCode !in 200..299) return
+            if (stopped) return 200
+            val code = request.responseCode
+            if (stopped || code !in 200..299) return code
             val chunks = QingsongRelayCrypto.ChunkAssembler()
-            request.inputStream.bufferedReader().use { reader ->
+            request.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
                 while (!stopped && !Thread.currentThread().isInterrupted) {
                     val line = reader.readLine() ?: break
                     val text = line.removePrefix("data:").trimStart()
                     if (!text.startsWith("{")) continue
                     val event = runCatching { JSONObject(text) }.getOrNull() ?: continue
                     if (event.optString("event") != "message") continue
-                    val blob = chunks.add(event.optString("message")) ?: continue
-                    val json = QingsongRelayCrypto.decryptFrameBlob(blob, material) ?: continue
-                    if (!stopped) QingsongBackgroundStore.handleDecryptedEnvelope(
-                        context, json, event.optString("id"), secret, url)
+                    val eventId = event.optString("id")
+                    val blob = chunks.add(event.optString("message"))
+                    if (blob != null) {
+                        val json = QingsongRelayCrypto.decryptFrameBlob(blob, material)
+                        if (json != null && !stopped) {
+                            QingsongBackgroundStore.handleDecryptedEnvelope(
+                                context, json, eventId, secret, url,
+                            )
+                        }
+                    }
+                    if (!stopped && !chunks.hasPending && eventId.isNotBlank()) {
+                        QingsongBackgroundStore.advanceEventCursor(context, eventId, secret, url)
+                    }
                 }
             }
+            return code
         } finally {
-            request.disconnect()
+            runCatching { request.disconnect() }
             connection = null
         }
     }
@@ -63,13 +103,17 @@ class QingsongSyncJobService : JobService() {
         val mailbox = QingsongMailbox(applicationContext)
         active = mailbox
         thread(name = "QingsongPoll") {
+            var retry = false
             try {
-                runCatching { mailbox.read(false) }
+                val ok = runCatching { mailbox.read(false) }
+                    .onFailure { Log.w(TAG, "Periodic mailbox poll failed", it) }
+                    .getOrDefault(false)
+                retry = !ok
             } finally {
                 android.os.Handler(mainLooper).post {
                     if (active === mailbox) {
                         active = null
-                        jobFinished(params, false)
+                        jobFinished(params, retry)
                     }
                 }
             }
@@ -80,10 +124,11 @@ class QingsongSyncJobService : JobService() {
     override fun onStopJob(params: JobParameters): Boolean {
         active?.stop()
         active = null
-        return false
+        return true
     }
 
     companion object {
+        private const val TAG = "QingsongJob"
         const val JOB_ID = 77901
 
         fun schedule(context: Context, enabled: Boolean) {
@@ -92,11 +137,15 @@ class QingsongSyncJobService : JobService() {
                 if (!enabled) {
                     scheduler.cancel(JOB_ID)
                 } else if (scheduler.allPendingJobs.none { it.id == JOB_ID }) {
-                    scheduler.schedule(JobInfo.Builder(JOB_ID, ComponentName(context, QingsongSyncJobService::class.java))
-                        .setPeriodic(15 * 60 * 1000L).setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
-                        .setPersisted(true).build())
+                    scheduler.schedule(
+                        JobInfo.Builder(JOB_ID, ComponentName(context, QingsongSyncJobService::class.java))
+                            .setPeriodic(15 * 60 * 1000L)
+                            .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+                            .setPersisted(true)
+                            .build(),
+                    )
                 }
-            }
+            }.onFailure { Log.w(TAG, "Failed to update JobScheduler", it) }
         }
     }
 }

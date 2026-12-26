@@ -1,5 +1,6 @@
 package com.ibetter.clone.ibetter
 
+import android.app.AlarmManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -8,58 +9,207 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.util.AtomicFile
+import android.util.Log
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.util.Calendar
 
 internal object QingsongBackgroundStore {
+    private const val TAG = "QingsongBg"
     private const val CHANNEL = "qingsong_agenda_reminders"
+    private const val POLL_ALARM_REQUEST_CODE = 77903
+    private const val POLL_INTERVAL_MS = 15 * 60 * 1000L
+    private const val DEADLINE_ID_BASE = 73000000
+    private val DEADLINE_REGEX = Regex("""^(\d{4})-(\d{2})-(\d{2})(?: (\d{2}):(\d{2}))?$""")
+
     fun prefs(context: Context) = context.getSharedPreferences("qingsong_bg_prefs", Context.MODE_PRIVATE)
     private fun cache(context: Context) = AtomicFile(File(context.filesDir, "qingsong_bg_notices.json"))
 
-    private fun ids(context: Context): List<String> {
+    private fun ids(context: Context): List<String> = runCatching {
         val data = JSONArray(prefs(context).getString("notifiedPushIds", "[]") ?: "[]")
-        return List(data.length()) { data.getString(it) }
+        List(data.length()) { data.getString(it) }
+    }.getOrElse { emptyList() }
+
+    private fun deadlineMinutes(context: Context): List<Int> = runCatching {
+        val raw = prefs(context).getString("deadlineReminderMinutes", null)
+            ?: return listOf(1440, 120, 30)
+        val data = JSONArray(raw)
+        List(data.length()) { data.optInt(it, -1) }.filter { it in 1..10080 }.distinct()
+    }.getOrElse { listOf(1440, 120, 30) }
+
+    private fun dartScheduledDeadlines(context: Context): JSONObject = runCatching {
+        JSONObject(prefs(context).getString("dartScheduledDeadlines", "{}") ?: "{}")
+    }.getOrElse { JSONObject() }
+
+    private fun pendingIntentFlags(base: Int): Int =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) base or PendingIntent.FLAG_IMMUTABLE else base
+
+    internal fun scheduleExactOrInexactAlarm(
+        context: Context,
+        triggerAtMs: Long,
+        pendingIntent: PendingIntent,
+    ) {
+        val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+        val canExact = Build.VERSION.SDK_INT < Build.VERSION_CODES.S || alarmManager.canScheduleExactAlarms()
+        if (canExact) {
+            val ok = runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMs, pendingIntent)
+                } else {
+                    alarmManager.setExact(AlarmManager.RTC_WAKEUP, triggerAtMs, pendingIntent)
+                }
+            }.onFailure { Log.w(TAG, "Exact alarm failed, falling back to inexact", it) }.isSuccess
+            if (ok) return
+        }
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMs, pendingIntent)
+            } else {
+                alarmManager.set(AlarmManager.RTC_WAKEUP, triggerAtMs, pendingIntent)
+            }
+        }.onFailure { Log.w(TAG, "Inexact alarm scheduling failed", it) }
+    }
+
+    internal fun scheduleNextPollAlarm(context: Context, delayMs: Long = POLL_INTERVAL_MS) {
+        val intent = Intent(context, QingsongPollAlarmReceiver::class.java)
+        val pending = PendingIntent.getBroadcast(
+            context,
+            POLL_ALARM_REQUEST_CODE,
+            intent,
+            pendingIntentFlags(PendingIntent.FLAG_UPDATE_CURRENT),
+        )
+        scheduleExactOrInexactAlarm(context, System.currentTimeMillis() + delayMs, pending)
+    }
+
+    internal fun cancelPollAlarm(context: Context) {
+        val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+        val intent = Intent(context, QingsongPollAlarmReceiver::class.java)
+        val pending = PendingIntent.getBroadcast(
+            context,
+            POLL_ALARM_REQUEST_CODE,
+            intent,
+            pendingIntentFlags(PendingIntent.FLAG_NO_CREATE),
+        )
+        if (pending != null) {
+            alarmManager.cancel(pending)
+            pending.cancel()
+        }
     }
 
     @Synchronized
     fun configure(context: Context, args: Map<*, *>) {
         val prefs = prefs(context)
-        val secret = args["relaySecret"] as? String ?: ""
+        val secret = (args["relaySecret"] as? String ?: "").trim()
         val url = (args["relayUrl"] as? String ?: "").trimEnd('/')
         val changed = secret != prefs.getString("relaySecret", "") || url != prefs.getString("relayUrl", "")
         val editor = prefs.edit()
         if (changed) {
+            cancelNativeDeadlineAlarms(context)
+            cancelPollAlarm(context)
             cache(context).delete()
             editor.clear()
-            context.stopService(Intent(context, QingsongPushForegroundService::class.java))
         }
         val seen = (args["notifiedPushIds"] as? List<*>)?.filterIsInstance<String>().orEmpty() +
             if (changed) emptyList() else ids(context)
-        if (changed || !prefs.contains("lastEventId")) {
-            editor.putString("lastEventId", args["lastEventId"] as? String ?: "")
+        val incomingSnapshotAt = (args["lastSnapshotAt"] as? Number)?.toLong() ?: 0L
+        val storedUpdatedAt = if (changed) 0L else prefs.getLong("updatedAt", 0L)
+        val incomingEventId = (args["lastEventId"] as? String)?.trim().orEmpty()
+        val storedEventId = if (changed) "" else prefs.getString("lastEventId", "").orEmpty()
+        if (changed ||
+            (incomingEventId.isNotEmpty() && (storedEventId.isBlank() || incomingSnapshotAt >= storedUpdatedAt))
+        ) {
+            editor.putString("lastEventId", incomingEventId)
+        }
+        if (changed || incomingSnapshotAt > storedUpdatedAt) {
+            editor.putLong("updatedAt", incomingSnapshotAt)
+        }
+        if (args.containsKey("deadlineReminderEnabled")) {
+            val enabled = args["deadlineReminderEnabled"] == true
+            editor.putBoolean("deadlineReminderEnabled", enabled)
+            if (!enabled) cancelNativeDeadlineAlarms(context)
+        }
+        val incomingMinutes = (args["deadlineReminderMinutes"] as? List<*>)
+            ?.mapNotNull { (it as? Number)?.toInt() }
+            ?.filter { it in 1..10080 }
+            ?.distinct()
+            ?.sorted()
+        if (incomingMinutes != null) {
+            editor.putString("deadlineReminderMinutes", JSONArray(incomingMinutes).toString())
         }
         editor.putString("relaySecret", secret).putString("relayUrl", url)
             .putBoolean("backgroundSyncEnabled", args["backgroundSyncEnabled"] == true)
             .putBoolean("realtimeEnabled", args["realtimeEnabled"] == true)
             .putBoolean("pushAlertEnabled", args["pushAlertEnabled"] == true)
             .putString("notifiedPushIds", JSONArray(seen.distinct().takeLast(100)).toString()).apply()
-        schedule(context)
+        schedule(context, reconnect = changed)
     }
 
-    fun schedule(context: Context, boot: Boolean = false) {
+    @Synchronized
+    fun syncDartDeadlines(context: Context, args: Map<*, *>) {
+        cancelNativeDeadlineAlarms(context)
+        val prefs = prefs(context)
+        val editor = prefs.edit()
+        if (args.containsKey("deadlineReminderEnabled")) {
+            editor.putBoolean("deadlineReminderEnabled", args["deadlineReminderEnabled"] == true)
+        }
+        val incomingMinutes = (args["deadlineReminderMinutes"] as? List<*>)
+            ?.mapNotNull { (it as? Number)?.toInt() }
+            ?.filter { it in 1..10080 }
+            ?.distinct()
+            ?.sorted()
+        if (incomingMinutes != null) {
+            editor.putString("deadlineReminderMinutes", JSONArray(incomingMinutes).toString())
+        }
+        val map = args["dartScheduledDeadlines"] as? Map<*, *>
+        val obj = JSONObject()
+        if (map != null) {
+            for ((k, v) in map) {
+                val id = k as? String ?: continue
+                val deadline = v as? String ?: continue
+                if (id.isNotBlank() && deadline.isNotBlank()) obj.put(id, deadline)
+            }
+        }
+        editor.putString("dartScheduledDeadlines", obj.toString()).apply()
+    }
+
+    fun schedule(
+        context: Context,
+        boot: Boolean = false,
+        reconnect: Boolean = false,
+        skipForeground: Boolean = false,
+    ) {
         val prefs = prefs(context)
         val paired = !prefs.getString("relaySecret", "").isNullOrBlank()
         val realtime = paired && prefs.getBoolean("realtimeEnabled", false)
-        val service = Intent(context, QingsongPushForegroundService::class.java)
+        val service = Intent(context, QingsongPushForegroundService::class.java).apply {
+            if (reconnect) action = QingsongPushForegroundService.ACTION_RECONNECT
+        }
         // Android 15+ prohibits starting dataSync from BOOT_COMPLETED.
-        val started = realtime && !(boot && Build.VERSION.SDK_INT >= 35) && runCatching {
-            if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(service) != null
-            else context.startService(service) != null
-        }.getOrDefault(false)
-        if (!realtime) runCatching { context.stopService(service) }
-        QingsongSyncJobService.schedule(context, paired &&
-            (prefs.getBoolean("backgroundSyncEnabled", false) || (realtime && !started)))
+        val started = if (!realtime) {
+            runCatching { context.stopService(service) }
+            false
+        } else if (skipForeground || (boot && Build.VERSION.SDK_INT >= 35)) {
+            false
+        } else if (QingsongPushForegroundService.isRunning && !reconnect) {
+            true
+        } else {
+            runCatching {
+                if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(service) != null
+                else context.startService(service) != null
+            }.onFailure { Log.w(TAG, "Failed to start foreground push service", it) }.getOrDefault(false)
+        }
+        val periodicEnabled = paired &&
+            (prefs.getBoolean("backgroundSyncEnabled", false) || (realtime && !started))
+        QingsongSyncJobService.schedule(context, periodicEnabled)
+        if (periodicEnabled && !started) {
+            scheduleNextPollAlarm(context)
+        } else {
+            cancelPollAlarm(context)
+        }
+        if (boot && paired) {
+            rearmNativeDeadlineAlarmsFromCache(context)
+        }
     }
 
     @Synchronized
@@ -80,58 +230,259 @@ internal object QingsongBackgroundStore {
     }
 
     @Synchronized
-    fun handleDecryptedEnvelope(context: Context, json: JSONObject, eventId: String, secret: String, url: String) {
+    fun advanceEventCursor(context: Context, eventId: String, secret: String, url: String) {
+        val prefs = prefs(context)
+        if (secret != prefs.getString("relaySecret", "") || url != prefs.getString("relayUrl", "")) return
+        if (eventId.isBlank()) return
+        prefs.edit().putString("lastEventId", eventId).apply()
+    }
+
+    @Synchronized
+    fun clearEventCursor(context: Context, secret: String, url: String) {
+        val prefs = prefs(context)
+        if (secret != prefs.getString("relaySecret", "") || url != prefs.getString("relayUrl", "")) return
+        prefs.edit().remove("lastEventId").apply()
+    }
+
+    @Synchronized
+    fun handleDecryptedEnvelope(
+        context: Context,
+        json: JSONObject,
+        eventId: String,
+        secret: String,
+        url: String,
+    ) {
         val prefs = prefs(context)
         if (secret != prefs.getString("relaySecret", "") || url != prefs.getString("relayUrl", "")) return
         if (json.optString("type") != "push_snapshot") return
         val notices = json.optJSONArray("notices") ?: return
         val ts = json.optLong("serverTime", json.optLong("ts"))
-        if (ts <= prefs.getLong("updatedAt", 0L)) return
-        val known = mutableSetOf<String>()
-        for (i in 0 until notices.length()) {
-            val id = notices.optJSONObject(i)?.optString("id") ?: return
-            if (id.isBlank()) return
-            known.add(id)
-        }
-        val data = JSONObject().put("updatedAt", ts).put("notices", notices)
-            .put("lastEventId", eventId).toString().toByteArray()
-        val file = cache(context)
-        val stream = file.startWrite()
-        try {
-            stream.write(data)
-            file.finishWrite(stream)
-        } catch (e: Exception) {
-            file.failWrite(stream)
-            throw e
-        }
-        prefs.edit().putLong("updatedAt", ts).putStringSet("knownNoticeIds", known)
-            .putString("lastEventId", eventId).apply()
-        val push = json.optJSONObject("push")
-        if (push != null && prefs.getBoolean("pushAlertEnabled", true) &&
-            claim(context, push.optString("id"), secret)) {
-            runCatching {
-                postAgendaNotification(context, push.optString("title", "轻松日程"), push.optString("body"),
-                    if (push.isNull("noticeId")) push.optString("id") else push.optString("noticeId"))
+        if (ts > prefs.getLong("updatedAt", 0L)) {
+            val known = mutableSetOf<String>()
+            var valid = true
+            for (i in 0 until notices.length()) {
+                val id = notices.optJSONObject(i)?.optString("id")
+                if (id.isNullOrBlank()) {
+                    valid = false
+                    break
+                }
+                known.add(id)
+            }
+            if (valid) {
+                val data = JSONObject().put("updatedAt", ts).put("notices", notices)
+                    .put("lastEventId", eventId).toString().toByteArray(Charsets.UTF_8)
+                val file = cache(context)
+                val stream = file.startWrite()
+                try {
+                    stream.write(data)
+                    file.finishWrite(stream)
+                } catch (e: Exception) {
+                    file.failWrite(stream)
+                    throw e
+                }
+                prefs.edit().putLong("updatedAt", ts).putStringSet("knownNoticeIds", known)
+                    .putString("lastEventId", eventId).apply()
+                runCatching { scheduleNativeDeadlineAlarms(context, notices) }
+                    .onFailure { Log.w(TAG, "Failed to schedule native deadline alarms", it) }
+                runCatching { CheckInWidgetProvider.refresh(context) }
             }
         }
-        runCatching { CheckInWidgetProvider.refresh(context) }
+        val push = json.optJSONObject("push")
+        val pushId = if (push == null || push.isNull("id")) "" else push.optString("id").trim()
+        if (push != null && pushId.isNotEmpty() && prefs.getBoolean("pushAlertEnabled", true) &&
+            claim(context, pushId, secret)
+        ) {
+            val title = if (push.isNull("title")) "轻松日程"
+            else push.optString("title").takeIf { it.isNotBlank() } ?: "轻松日程"
+            val body = if (push.isNull("body")) "" else push.optString("body")
+            val noticeId = if (push.isNull("noticeId")) pushId
+            else push.optString("noticeId").takeIf { it.isNotBlank() } ?: pushId
+            runCatching {
+                postAgendaNotification(
+                    context = context,
+                    title = title,
+                    body = body,
+                    noticeId = noticeId,
+                    notificationKey = pushId,
+                )
+            }.onFailure { Log.w(TAG, "Failed to post background push notification", it) }
+        }
+    }
+
+    @Synchronized
+    fun cancelNativeDeadlineAlarms(context: Context) {
+        val prefs = prefs(context)
+        val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
+        val stored = runCatching {
+            JSONArray(prefs.getString("nativeDeadlineAlarmIds", "[]") ?: "[]")
+        }.getOrElse { JSONArray() }
+        if (alarmManager != null) {
+            for (i in 0 until stored.length()) {
+                val reqCode = stored.optInt(i, -1)
+                if (reqCode < DEADLINE_ID_BASE) continue
+                val pending = PendingIntent.getBroadcast(
+                    context,
+                    reqCode,
+                    Intent(context, QingsongDeadlineAlarmReceiver::class.java),
+                    pendingIntentFlags(PendingIntent.FLAG_NO_CREATE),
+                )
+                if (pending != null) {
+                    alarmManager.cancel(pending)
+                    pending.cancel()
+                }
+            }
+        }
+        prefs.edit().putString("nativeDeadlineAlarmIds", "[]").apply()
+    }
+
+    @Synchronized
+    fun rearmNativeDeadlineAlarmsFromCache(context: Context) {
+        val notices = runCatching {
+            JSONObject(cache(context).readFully().toString(Charsets.UTF_8)).optJSONArray("notices")
+        }.getOrNull() ?: return
+        runCatching { scheduleNativeDeadlineAlarms(context, notices) }
+            .onFailure { Log.w(TAG, "Failed to rearm native deadline alarms", it) }
+    }
+
+    private data class NativeDeadlineAlarm(
+        val triggerAtMs: Long,
+        val noticeId: String,
+        val title: String,
+        val deadline: String,
+        val minutes: Int,
+    )
+
+    private fun parseDeadlineMillis(deadline: String): Long? {
+        val match = DEADLINE_REGEX.matchEntire(deadline.trim()) ?: return null
+        val year = match.groupValues[1].toIntOrNull() ?: return null
+        val month = match.groupValues[2].toIntOrNull() ?: return null
+        val day = match.groupValues[3].toIntOrNull() ?: return null
+        val hasTime = match.groupValues[4].isNotEmpty()
+        val hour = if (hasTime) (match.groupValues[4].toIntOrNull() ?: return null) else 23
+        val minute = if (hasTime) (match.groupValues[5].toIntOrNull() ?: return null) else 59
+        val second = if (hasTime) 0 else 59
+        if (month !in 1..12 || day !in 1..31 || hour !in 0..23 || minute !in 0..59) return null
+        return runCatching {
+            Calendar.getInstance().apply {
+                isLenient = false
+                set(Calendar.YEAR, year)
+                set(Calendar.MONTH, month - 1)
+                set(Calendar.DAY_OF_MONTH, day)
+                set(Calendar.HOUR_OF_DAY, hour)
+                set(Calendar.MINUTE, minute)
+                set(Calendar.SECOND, second)
+                set(Calendar.MILLISECOND, 0)
+            }.timeInMillis
+        }.getOrNull()
+    }
+
+    @Synchronized
+    private fun scheduleNativeDeadlineAlarms(context: Context, notices: JSONArray) {
+        cancelNativeDeadlineAlarms(context)
+        val prefs = prefs(context)
+        if (!prefs.getBoolean("deadlineReminderEnabled", true)) return
+        val minutesList = deadlineMinutes(context)
+        if (minutesList.isEmpty()) return
+        val dartCovered = dartScheduledDeadlines(context)
+        val now = System.currentTimeMillis()
+        val candidates = mutableListOf<NativeDeadlineAlarm>()
+        for (i in 0 until notices.length()) {
+            val n = notices.optJSONObject(i) ?: continue
+            val status = n.optString("status", "new")
+            if (status == "done" || status == "skip") continue
+            val id = if (n.isNull("id")) "" else n.optString("id").trim()
+            val title = if (n.isNull("title")) "" else n.optString("title").trim()
+            val deadline = if (n.isNull("deadline")) "" else n.optString("deadline").trim()
+            if (id.isEmpty() || title.isEmpty() || deadline.isEmpty()) continue
+            if (dartCovered.optString(id) == deadline) continue
+            val dueMs = parseDeadlineMillis(deadline) ?: continue
+            for (mins in minutesList) {
+                val triggerAt = dueMs - mins * 60_000L
+                if (triggerAt > now) {
+                    candidates.add(NativeDeadlineAlarm(triggerAt, id, title, deadline, mins))
+                }
+            }
+        }
+        if (candidates.isEmpty()) return
+        candidates.sortWith(compareBy<NativeDeadlineAlarm> { it.triggerAtMs }.thenBy { it.noticeId })
+        val used = mutableSetOf<Int>()
+        val scheduledIds = JSONArray()
+        for (item in candidates.take(40)) {
+            var reqCode = DEADLINE_ID_BASE +
+                (("${item.noticeId}:${item.minutes}".hashCode()) and Int.MAX_VALUE) % 1000000
+            while (!used.add(reqCode)) {
+                reqCode = if (reqCode == DEADLINE_ID_BASE + 999999) DEADLINE_ID_BASE else reqCode + 1
+            }
+            val intent = Intent(context, QingsongDeadlineAlarmReceiver::class.java)
+                .putExtra("noticeId", item.noticeId)
+                .putExtra("title", item.title)
+                .putExtra("deadline", item.deadline)
+                .putExtra("notificationId", reqCode)
+            val pending = PendingIntent.getBroadcast(
+                context,
+                reqCode,
+                intent,
+                pendingIntentFlags(PendingIntent.FLAG_UPDATE_CURRENT),
+            )
+            scheduleExactOrInexactAlarm(context, item.triggerAtMs, pending)
+            scheduledIds.put(reqCode)
+        }
+        prefs.edit().putString("nativeDeadlineAlarmIds", scheduledIds.toString()).apply()
+    }
+
+    @Synchronized
+    fun isNoticeActiveInCache(context: Context, noticeId: String): Boolean {
+        val notices = runCatching {
+            JSONObject(cache(context).readFully().toString(Charsets.UTF_8)).optJSONArray("notices")
+        }.getOrNull() ?: return true
+        for (i in 0 until notices.length()) {
+            val n = notices.optJSONObject(i) ?: continue
+            if (n.optString("id") == noticeId) {
+                val status = n.optString("status", "new")
+                return status != "done" && status != "skip"
+            }
+        }
+        return true
     }
 
     @Suppress("DEPRECATION")
-    fun postAgendaNotification(context: Context, title: String, body: String, noticeId: String) {
+    fun postAgendaNotification(
+        context: Context,
+        title: String,
+        body: String,
+        noticeId: String,
+        notificationKey: String = noticeId,
+        idBase: Int = 72000000,
+    ) {
         val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val builder = if (Build.VERSION.SDK_INT >= 26) {
-            manager.createNotificationChannel(NotificationChannel(CHANNEL, "日程与截止提醒", NotificationManager.IMPORTANCE_HIGH))
+            manager.createNotificationChannel(
+                NotificationChannel(CHANNEL, "日程与截止提醒", NotificationManager.IMPORTANCE_HIGH),
+            )
             Notification.Builder(context, CHANNEL)
-        } else Notification.Builder(context).setPriority(Notification.PRIORITY_HIGH)
-        val id = 72000000 + (noticeId.hashCode() and Int.MAX_VALUE) % 1000000
+        } else {
+            Notification.Builder(context).setPriority(Notification.PRIORITY_HIGH)
+        }
+        val id = idBase + (notificationKey.hashCode() and Int.MAX_VALUE) % 1000000
         val intent = Intent(context, MainActivity::class.java)
-            .putExtra("open_tab", "qingsong").putExtra("noticeId", noticeId)
+            .putExtra("open_tab", "qingsong")
+            .putExtra("noticeId", noticeId)
             .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-        val pending = PendingIntent.getActivity(context, id, intent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-        manager.notify(id, builder.setSmallIcon(R.mipmap.ic_launcher).setContentTitle(title)
-            .setContentText(body).setStyle(Notification.BigTextStyle().bigText(body))
-            .setContentIntent(pending).setAutoCancel(true).build())
+        val pending = PendingIntent.getActivity(
+            context,
+            id,
+            intent,
+            pendingIntentFlags(PendingIntent.FLAG_UPDATE_CURRENT),
+        )
+        manager.notify(
+            id,
+            builder.setSmallIcon(R.mipmap.ic_launcher)
+                .setContentTitle(title)
+                .setContentText(body)
+                .setStyle(Notification.BigTextStyle().bigText(body))
+                .setContentIntent(pending)
+                .setAutoCancel(true)
+                .build(),
+        )
     }
 }

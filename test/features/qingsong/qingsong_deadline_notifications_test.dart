@@ -41,6 +41,24 @@ void main() {
       expect(adapter.pending, hasLength(3));
       expect(adapter.pending.keys, everyElement(inInclusiveRange(70000000, 70999999)));
       expect(adapter.scheduledCalls.first.payload, 'qingsong:a');
+      expect(
+        adapter.scheduledCalls.every(
+          (c) => c.androidScheduleMode == AndroidScheduleMode.exactAllowWhileIdle,
+        ),
+        isTrue,
+      );
+      adapter.canScheduleExactResult = false;
+      adapter.scheduledCalls.clear();
+      await service.syncQingsongDeadlines(
+        const [QingsongNotice(id: 'a', title: '课', deadline: '2026-12-17 13:00')],
+        enabled: true,
+        reminderMinutes: [30],
+      );
+      expect(
+        adapter.scheduledCalls.single.androidScheduleMode,
+        AndroidScheduleMode.inexactAllowWhileIdle,
+      );
+      adapter.canScheduleExactResult = true;
       await service.syncQingsongDeadlines(
         List.generate(80, (i) => QingsongNotice(id: '$i', title: '任务', deadline: '2026-12-18')),
         enabled: true,

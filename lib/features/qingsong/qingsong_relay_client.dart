@@ -14,19 +14,27 @@ typedef StatusChange = ({String id, String status});
 typedef Envelope = Map<String, dynamic>;
 
 class QingsongPushAlert {
-  const QingsongPushAlert(this.id, this.title, this.body, this.noticeId);
+  const QingsongPushAlert(
+    this.id,
+    this.title,
+    this.body,
+    this.noticeId, {
+    this.timestamp,
+  });
   final String id;
   final String title;
   final String body;
   final String? noticeId;
+  final int? timestamp;
 
-  static QingsongPushAlert? parse(Object? value) {
+  static QingsongPushAlert? parse(Object? value, {int? timestamp}) {
     if (value is! Map || value['id'] is! String || value['id'] == '') return null;
     return QingsongPushAlert(
       value['id'] as String,
       value['title']?.toString() ?? '轻松日程',
       value['body']?.toString() ?? '',
       value['noticeId']?.toString(),
+      timestamp: timestamp,
     );
   }
 }
@@ -56,15 +64,19 @@ class RelaySnapshot {
     if (raw is! List) return null;
     final notices = raw.map(QingsongNotice.tryParse).whereType<QingsongNotice>().toList();
     if (notices.length != raw.length) return null;
-    final push = QingsongPushAlert.parse(data['push']);
+    final ts = data['serverTime'] ?? data['ts'] ?? data['updatedAt'];
+    final serverTime = ts is num ? ts.toInt() : 0;
+    final push = QingsongPushAlert.parse(
+      data['push'],
+      timestamp: serverTime > 0 ? serverTime : null,
+    );
     final ids = data['createdMap'];
     final errors = data['errors'];
     final warnings=data['warnings'];
-    final ts = data['serverTime'] ?? data['ts'] ?? data['updatedAt'];
     return RelaySnapshot(
       notices: notices,
       lastEventId: eventId,
-      serverTime: ts is num ? ts.toInt() : 0,
+      serverTime: serverTime,
       pushAlerts: [?push],
       createdMap: {
         if (ids is Map)
@@ -111,13 +123,18 @@ class QingsongRelayClient implements QingsongRelayExtensions {
 
   Future<HttpClientResponse> _open(HttpClient client, {required bool live, String? since}) async {
     final topic = (await _material).pc2phoneTopic;
-    final uri = Uri.parse('$_url/$topic/${live ? 'sse' : 'json'}').replace(
-      queryParameters: {
-        if (!live) 'poll': '1',
-        if (since != null && since.isNotEmpty) 'since': since else if (!live) 'since': '12h',
-      },
-    );
+    final params = <String, String>{
+      if (!live) 'poll': '1',
+      if (since != null && since.isNotEmpty) 'since': since else if (!live) 'since': '12h',
+    };
+    final base = Uri.parse('$_url/$topic/${live ? 'sse' : 'json'}');
+    final uri = params.isEmpty ? base : base.replace(queryParameters: params);
     final request = await client.getUrl(uri).timeout(timeout);
+    if (live) {
+      request.headers.set(HttpHeaders.acceptHeader, 'text/event-stream');
+      request.headers.set(HttpHeaders.cacheControlHeader, 'no-cache');
+      request.headers.set(HttpHeaders.acceptEncodingHeader, 'identity');
+    }
     final response = await request.close().timeout(timeout);
     _check(response);
     return response;
@@ -208,7 +225,7 @@ class QingsongRelayClient implements QingsongRelayExtensions {
   @override
   Future<QingsongPing> ping() async {
     try {
-      final data = await _request('ping', 'pong', {'client': 'ibetter', 'version': '1.7.4'});
+      final data = await _request('ping', 'pong', {'client': 'ibetter', 'version': '1.7.5'});
       return QingsongPing(version: data['version']?.toString() ?? '?', protocol: 2);
     } on TimeoutException {
       await _offline();
@@ -261,38 +278,47 @@ class QingsongRelayClient implements QingsongRelayExtensions {
   }
 
   Future<RelaySnapshot> fetchMailboxSnapshots({String? since}) async {
-    final client = _factory();
-    Future<RelaySnapshot> poll() async {
-      final response = await _open(client, live: false, since: since);
-      RelaySnapshot? latest;
-      final alerts = <String, QingsongPushAlert>{};
-      var cursor = since ?? '';
-      await for (final event in _events(response)) {
-        if (event.id.isNotEmpty) cursor = event.id;
-        if (event.data['type'] != 'push_snapshot') continue;
-        final next = RelaySnapshot.parse(event.data);
-        if (next == null) continue;
-        if (latest == null || next.serverTime >= latest.serverTime) latest = next;
-        for (final alert in next.pushAlerts) {
-          alerts[alert.id] = alert;
+    Future<RelaySnapshot> poll(String? cursorArg) async {
+      final client = _factory()..connectionTimeout = timeout;
+      try {
+        final response = await _open(client, live: false, since: cursorArg);
+        RelaySnapshot? latest;
+        final alerts = <String, QingsongPushAlert>{};
+        var cursor = (cursorArg != null && cursorArg != '12h') ? cursorArg : '';
+        await for (final event in _events(response)) {
+          if (event.id.isNotEmpty) cursor = event.id;
+          if (event.data['type'] != 'push_snapshot') continue;
+          final next = RelaySnapshot.parse(event.data);
+          if (next == null) continue;
+          if (latest == null || next.serverTime >= latest.serverTime) latest = next;
+          for (final alert in next.pushAlerts) {
+            alerts[alert.id] = alert;
+          }
         }
+        return RelaySnapshot(
+          notices: latest?.notices ?? const [],
+          serverTime: latest?.serverTime ?? 0,
+          hasSnapshot: latest != null,
+          pushAlerts: alerts.values.toList(),
+          lastEventId: cursor,
+          fromOfflineMailbox: true,
+        );
+      } finally {
+        client.close(force: true);
       }
-      return RelaySnapshot(
-        notices: latest?.notices ?? const [],
-        serverTime: latest?.serverTime ?? 0,
-        hasSnapshot: latest != null,
-        pushAlerts: alerts.values.toList(),
-        lastEventId: cursor,
-        fromOfflineMailbox: true,
-      );
     }
 
     try {
-      return await poll().timeout(timeout);
+      try {
+        return await poll(since).timeout(timeout);
+      } on QingsongException catch (e) {
+        if (e.statusCode == 400 && since != null && since.isNotEmpty && since != '12h') {
+          return await poll('12h').timeout(timeout);
+        }
+        rethrow;
+      }
     } on IOException {
       throw const QingsongException('无法读取加密信箱');
-    } finally {
-      client.close(force: true);
     }
   }
 

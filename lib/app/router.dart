@@ -176,18 +176,22 @@ class _ShellState extends ConsumerState<_Shell> {
 
     try {
       final config = await ref.read(updateConfigProvider.future);
-      if (!config.autoCheck || !config.hasValidRepo) return;
-      final result = await service.checkForUpdate(config);
+      if (!mounted || !config.autoCheck || !config.hasValidRepo) return;
+
+      final prefetchState = await ref
+          .read(updatePrefetchProvider.notifier)
+          .checkAndPrefetch();
       if (!mounted) return;
-      if (result.status == UpdateCheckStatus.updateAvailable &&
-          result.release != null &&
-          result.release!.tagName != config.ignoredTag) {
-        await showUpdateDialog(
-          context,
-          release: result.release!,
-          currentVersion: result.currentVersion,
-        );
-      }
+
+      final release = prefetchState.release;
+      if (release == null || release.tagName == config.ignoredTag) return;
+
+      await showUpdateDialog(
+        context,
+        release: release,
+        currentVersion: prefetchState.currentVersion ?? AppVersion.fallback,
+        preparedApkPath: prefetchState.isReady ? prefetchState.preparedApkPath : null,
+      );
     } catch (_) {
       // Startup checks must stay silent on transient network failures.
     }

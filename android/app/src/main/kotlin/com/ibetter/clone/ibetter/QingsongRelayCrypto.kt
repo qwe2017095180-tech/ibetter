@@ -16,12 +16,18 @@ internal object QingsongRelayCrypto {
             init(SecretKeySpec(key, "HmacSHA256"))
             doFinal(bytes)
         }
-        val prk = mac("qingsong-rili-e2ee-v2-salt".toByteArray(), secret.trim().toByteArray())
-        fun expand(info: String) = mac(prk, info.toByteArray() + byteArrayOf(1))
+        val prk = mac(
+            "qingsong-rili-e2ee-v2-salt".toByteArray(Charsets.UTF_8),
+            secret.trim().toByteArray(Charsets.UTF_8),
+        )
+        fun expand(info: String) = mac(prk, info.toByteArray(Charsets.UTF_8) + byteArrayOf(1))
         fun topic(name: String) = expand("qingsong:topic:$name:v2").take(16)
             .joinToString("") { (it.toInt() and 255).toString(16).padStart(2, '0') }
-        return Material("qs2-d-" + topic("pc2phone"), "qs2-u-" + topic("phone2pc"),
-            expand("qingsong:aes256gcm:v2"))
+        return Material(
+            "qs2-d-" + topic("pc2phone"),
+            "qs2-u-" + topic("phone2pc"),
+            expand("qingsong:aes256gcm:v2"),
+        )
     }
 
     fun decryptFrameBlob(blob: String, material: Material, direction: String = "pc2phone"): JSONObject? =
@@ -29,11 +35,16 @@ internal object QingsongRelayCrypto {
             val bytes = Base64.decode(blob, Base64.URL_SAFE or Base64.NO_WRAP)
             require(bytes.size > 28)
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(material.aesKey, "AES"),
-                GCMParameterSpec(128, bytes, 0, 12))
-            cipher.updateAAD("qs2:$direction".toByteArray())
+            cipher.init(
+                Cipher.DECRYPT_MODE,
+                SecretKeySpec(material.aesKey, "AES"),
+                GCMParameterSpec(128, bytes, 0, 12),
+            )
+            cipher.updateAAD("qs2:$direction".toByteArray(Charsets.UTF_8))
             val compressed = cipher.doFinal(bytes, 12, bytes.size - 12)
-            val json = GZIPInputStream(compressed.inputStream()).bufferedReader().use { it.readText() }
+            val json = GZIPInputStream(compressed.inputStream()).bufferedReader(Charsets.UTF_8).use {
+                it.readText()
+            }
             JSONObject(json).takeIf { it.optInt("v") == 2 }
         }.getOrNull()
 
@@ -42,8 +53,11 @@ internal object QingsongRelayCrypto {
         private val pending = linkedMapOf<String, Batch>()
         private val pattern = Regex("""qs2\.([a-f0-9]{12})\.([1-9]\d?)\.([1-9]\d?)\.([A-Za-z0-9_-]{1,2400}={0,2})""")
 
+        val hasPending: Boolean
+            get() = pending.isNotEmpty()
+
         fun add(frame: String): String? {
-            val (id, part, total, data) = pattern.matchEntire(frame)?.destructured ?: return null
+            val (id, part, total, data) = pattern.matchEntire(frame.trim())?.destructured ?: return null
             val count = total.toInt()
             val index = part.toInt() - 1
             if (count > 32 || index >= count) return null
