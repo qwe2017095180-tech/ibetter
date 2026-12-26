@@ -28,14 +28,13 @@ class _FakePlatform implements UpdatePlatformAdapter {
   _FakePlatform({
     required this.cacheDir,
     this.installResult = InstallResult.launched,
-    this.isAndroid = true,
     this.wifiConnected = true,
   });
 
   final Directory cacheDir;
   InstallResult installResult;
   @override
-  final bool isAndroid;
+  bool isAndroid = true;
   bool wifiConnected;
   final List<String> installedPaths = [];
   final List<String> openedUrls = [];
