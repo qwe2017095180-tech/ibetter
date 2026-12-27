@@ -27,6 +27,53 @@ class _FakeScanBridge extends NativeBridge {
   Future<String?> scanQrCode() async => scanned;
 }
 
+class _HealthBridge extends NativeBridge {
+  NotificationHealthStatus health = const NotificationHealthStatus(
+    notificationsEnabled: true,
+    agendaChannelHighPriority: false,
+    ignoringBatteryOptimizations: true,
+    lastBackgroundError: 'HTTP 429，服务器限流',
+    manufacturer: 'Test',
+    sdkInt: 37,
+  );
+  String? channel;
+  int? delay;
+  bool exactOpened = false;
+  bool startOpened = false;
+  bool batteryOpened = false;
+  bool realtimeEnabled = false;
+  NativeTestAlarmResult result = const NativeTestAlarmResult(ok: true, exact: true);
+
+  @override
+  Future<NotificationHealthStatus> getNotificationHealth() async => health;
+
+  @override
+  Future<bool> openNotificationSettings({String? channelId}) async {
+    channel = channelId;
+    return true;
+  }
+
+  @override
+  Future<bool> openExactAlarmSettings() async => exactOpened = true;
+
+  @override
+  Future<bool> openAutoStartSettings() async => startOpened = true;
+
+  @override
+  Future<bool> openBatteryOptimizationSettings() async => batteryOpened = true;
+
+  @override
+  Future<void> configureQingsongBackground(Map<String, dynamic> settings) async {
+    realtimeEnabled = settings['realtimeEnabled'] == true;
+  }
+
+  @override
+  Future<NativeTestAlarmResult> scheduleNativeTestAlarm({int delaySeconds = 15}) async {
+    delay = delaySeconds;
+    return result;
+  }
+}
+
 class _FakeApi implements QingsongApi {
   @override
   Future<QingsongNotice?> updateNotice(String remoteId,{String? title, String? deadline, bool clearDeadline=false, String? category, String? note, String? status, int? updatedAt}) => throw UnimplementedError();
@@ -59,6 +106,109 @@ class _FakeApi implements QingsongApi {
 
 void main() {
   driftRuntimeOptions.dontWarnAboutMultipleDatabases = true;
+
+  test('health decodes channel and heartbeat state and safely handles unsupported hosts', () async {
+    final health = NotificationHealthStatus.fromMap({
+      'notificationsEnabled': true,
+      'habitChannelSilent': true,
+      'exactAlarmAllowed': true,
+      'realtimeServiceRunning': true,
+      'realtimeServiceStale': true,
+      'lastBackgroundSuccessAt': 1798300800000,
+    });
+    expect(health.agendaReady, isTrue);
+    expect(health.habitReady, isFalse);
+    expect(health.realtimeReady, isFalse);
+    expect(health.lastBackgroundSuccessAt, 1798300800000);
+    const unsupported = NativeBridge();
+    expect((await unsupported.getNotificationHealth()).available, isFalse);
+    expect((await unsupported.scheduleNativeTestAlarm()).ok, isFalse);
+  });
+
+  testWidgets('Android health opens settings, rechecks state and schedules a 15 second alarm', (tester) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    final bridge = _HealthBridge();
+    final store = InMemoryQingsongConfigStore(
+      const QingsongConfig(relaySecret: 'QingsongTestVectorSecret20261217'),
+    );
+    await tester.pumpWidget(ProviderScope(
+      overrides: [
+        nativeBridgeProvider.overrideWithValue(bridge),
+        qingsongConfigStoreProvider.overrideWithValue(store),
+      ],
+      child: MaterialApp(theme: AppTheme.light(), home: const MorePage()),
+    ));
+    await tester.pumpAndSettle();
+    final row = find.byKey(const ValueKey('more_notification_health_row'));
+    await tester.scrollUntilVisible(row, 180);
+    await tester.pumpAndSettle();
+    expect(find.text('有 3 项权限待开启，点此修复'), findsOneWidget);
+    await tester.tap(row);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('HTTP 429'), findsOneWidget);
+    await tester.tap(find.text('去开启').first);
+    await tester.pumpAndSettle();
+    expect(bridge.channel, 'qingsong_agenda_reminders');
+    await tester.tap(find.text('去开启').at(1));
+    await tester.pumpAndSettle();
+    expect(bridge.exactOpened, isTrue);
+    await tester.ensureVisible(find.text('去检查'));
+    await tester.tap(find.text('去检查'));
+    await tester.pumpAndSettle();
+    expect(bridge.startOpened, isTrue);
+    await tester.ensureVisible(find.text('去开启').last);
+    await tester.tap(find.text('去开启').last);
+    await tester.pumpAndSettle();
+    await tester.pump(const Duration(milliseconds: 500));
+    await tester.pumpAndSettle();
+    expect(bridge.realtimeEnabled, isTrue);
+    await tester.tap(find.text('15 秒锁屏提醒实测'));
+    await tester.pumpAndSettle();
+    expect(bridge.delay, 15);
+    expect(find.text('已设定 15 秒后响铃，请立即按 Home 键退到桌面并锁屏验证！'), findsOneWidget);
+    bridge.result = const NativeTestAlarmResult(ok: true);
+    await tester.tap(find.text('15 秒锁屏提醒实测'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('系统可能延迟送达'), findsOneWidget);
+    bridge.result = const NativeTestAlarmResult();
+    await tester.tap(find.text('15 秒锁屏提醒实测'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('实测闹钟设置失败'), findsOneWidget);
+    bridge.health = const NotificationHealthStatus(
+      notificationsEnabled: true,
+      exactAlarmAllowed: true,
+      realtimeServiceRunning: true,
+    );
+    await tester.tap(find.text('重新检测'));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('去开启'));
+    await tester.tap(find.text('去开启'));
+    await tester.pumpAndSettle();
+    expect(bridge.batteryOpened, isTrue);
+    bridge.health = const NotificationHealthStatus(
+      notificationsEnabled: true,
+      exactAlarmAllowed: true,
+      realtimeServiceRunning: true,
+      ignoringBatteryOptimizations: true,
+    );
+    for (final state in const [
+      AppLifecycleState.inactive,
+      AppLifecycleState.hidden,
+      AppLifecycleState.paused,
+      AppLifecycleState.hidden,
+      AppLifecycleState.inactive,
+      AppLifecycleState.resumed,
+    ]) {
+      tester.binding.handleAppLifecycleStateChanged(state);
+    }
+    await tester.pumpAndSettle();
+    expect(find.text('去开启'), findsNothing);
+    await tester.tap(find.byTooltip('关闭'));
+    await tester.pumpAndSettle();
+    expect(find.text('全部正常'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
 
   testWidgets('clipboard pairing saves both transports, synchronizes and edits reminders', (
     tester,
@@ -97,6 +247,7 @@ void main() {
     expect(paired.relaySecret, secret);
     expect(paired.token, 'ABCD1234');
     expect(paired.lastTransport, '局域网直连');
+    expect(paired.realtimeForegroundService, isTrue);
     expect(paired.lastSyncAt, isNotNull);
     expect(find.text(secret), findsNothing);
     final row = find.text('截止前本地提醒');

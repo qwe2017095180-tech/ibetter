@@ -3,6 +3,7 @@ import 'dart:io' show Platform;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart' show AppLifecycleListener;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 /// Bundled sound effects played via Android SoundPool when `soundEnabled` is true.
@@ -15,6 +16,80 @@ enum AppSound {
   const AppSound(this.wireName);
 
   final String wireName;
+}
+
+class NotificationHealthStatus {
+  const NotificationHealthStatus({
+    this.available = true,
+    this.notificationsEnabled = false,
+    this.agendaChannelEnabled = true,
+    this.agendaChannelHighPriority = true,
+    this.agendaChannelSilent = false,
+    this.habitChannelEnabled = true,
+    this.habitChannelHighPriority = true,
+    this.habitChannelSilent = false,
+    this.exactAlarmAllowed = false,
+    this.ignoringBatteryOptimizations = false,
+    this.realtimeServiceRunning = false,
+    this.realtimeServiceStale = false,
+    this.lastBackgroundPollAt = 0,
+    this.lastBackgroundSuccessAt = 0,
+    this.lastBackgroundError = '',
+    this.manufacturer = '',
+    this.sdkInt = 0,
+  });
+
+  final bool available;
+  final bool notificationsEnabled;
+  final bool agendaChannelEnabled;
+  final bool agendaChannelHighPriority;
+  final bool agendaChannelSilent;
+  final bool habitChannelEnabled;
+  final bool habitChannelHighPriority;
+  final bool habitChannelSilent;
+  final bool exactAlarmAllowed;
+  final bool ignoringBatteryOptimizations;
+  final bool realtimeServiceRunning;
+  final bool realtimeServiceStale;
+  final int lastBackgroundPollAt;
+  final int lastBackgroundSuccessAt;
+  final String lastBackgroundError;
+  final String manufacturer;
+  final int sdkInt;
+
+  bool get agendaReady => agendaChannelEnabled && agendaChannelHighPriority && !agendaChannelSilent;
+  bool get habitReady => habitChannelEnabled && habitChannelHighPriority && !habitChannelSilent;
+  bool get realtimeReady => realtimeServiceRunning && !realtimeServiceStale;
+
+  factory NotificationHealthStatus.fromMap(Map<Object?, Object?> data) {
+    int number(String key) => data[key] is num ? (data[key] as num).toInt() : 0;
+    return NotificationHealthStatus(
+      notificationsEnabled: data['notificationsEnabled'] == true,
+      agendaChannelEnabled: data['agendaChannelEnabled'] != false,
+      agendaChannelHighPriority: data['agendaChannelHighPriority'] != false,
+      agendaChannelSilent: data['agendaChannelSilent'] == true,
+      habitChannelEnabled: data['habitChannelEnabled'] != false,
+      habitChannelHighPriority: data['habitChannelHighPriority'] != false,
+      habitChannelSilent: data['habitChannelSilent'] == true,
+      exactAlarmAllowed: data['exactAlarmAllowed'] == true,
+      ignoringBatteryOptimizations: data['ignoringBatteryOptimizations'] == true,
+      realtimeServiceRunning: data['realtimeServiceRunning'] == true,
+      realtimeServiceStale: data['realtimeServiceStale'] == true,
+      lastBackgroundPollAt: number('lastBackgroundPollAt'),
+      lastBackgroundSuccessAt: number('lastBackgroundSuccessAt'),
+      lastBackgroundError: data['lastBackgroundError']?.toString() ?? '',
+      manufacturer: data['manufacturer']?.toString() ?? '',
+      sdkInt: number('sdkInt'),
+    );
+  }
+}
+
+class NativeTestAlarmResult {
+  const NativeTestAlarmResult({this.ok = false, this.exact = false, this.triggerAt = 0});
+
+  final bool ok;
+  final bool exact;
+  final int triggerAt;
 }
 
 /// Platform bridge for Android gallery image picking, native SoundPool SFX, & home-screen widget sync.
@@ -34,7 +109,7 @@ class NativeBridge {
     }
   }
 
-  Future<String?> scanQrCode()=>_invoke<String>('scanQrCode');
+  Future<String?> scanQrCode() => _invoke<String>('scanQrCode');
 
   Future<void> configureQingsongBackground(Map<String, dynamic> settings) async {
     await _invoke<void>('configureQingsongBackground', settings);
@@ -44,11 +119,13 @@ class NativeBridge {
     required bool enabled,
     required List<int> reminderMinutes,
     required Map<String, String> scheduledDeadlines,
+    List<String> locallyOverriddenIds = const [],
   }) async {
     await _invoke<void>('syncNativeDeadlineState', {
       'deadlineReminderEnabled': enabled,
       'deadlineReminderMinutes': reminderMinutes,
       'dartScheduledDeadlines': scheduledDeadlines,
+      'locallyOverriddenIds': locallyOverriddenIds,
     });
   }
 
@@ -67,6 +144,33 @@ class NativeBridge {
 
   Future<bool> claimQingsongPush(String id, String secret) async =>
       await _invoke<bool>('claimQingsongPush', {'id': id, 'relaySecret': secret}) ?? true;
+
+  Future<NotificationHealthStatus> getNotificationHealth() async {
+    final data = await _invoke<Map<Object?, Object?>>('getNotificationHealth');
+    return data == null
+        ? const NotificationHealthStatus(available: false)
+        : NotificationHealthStatus.fromMap(data);
+  }
+
+  Future<bool> openNotificationSettings({String? channelId}) async =>
+      await _invoke<bool>('openNotificationSettings', {'channelId': channelId}) ?? false;
+
+  Future<bool> openExactAlarmSettings() async =>
+      await _invoke<bool>('openExactAlarmSettings') ?? false;
+
+  Future<bool> openAutoStartSettings() async =>
+      await _invoke<bool>('openAutoStartSettings') ?? false;
+
+  Future<NativeTestAlarmResult> scheduleNativeTestAlarm({int delaySeconds = 15}) async {
+    final data = await _invoke<Map<Object?, Object?>>('scheduleNativeTestAlarm', {
+      'delaySeconds': delaySeconds,
+    });
+    return NativeTestAlarmResult(
+      ok: data?['ok'] == true,
+      exact: data?['exact'] == true,
+      triggerAt: data?['triggerAt'] is num ? (data!['triggerAt'] as num).toInt() : 0,
+    );
+  }
 
   Future<bool> isIgnoringBatteryOptimizations() async =>
       await _invoke<bool>('isIgnoringBatteryOptimizations') ?? false;
@@ -124,3 +228,9 @@ class NativeBridge {
 }
 
 final nativeBridgeProvider = Provider<NativeBridge>((ref) => const NativeBridge());
+
+final notificationHealthProvider = FutureProvider.autoDispose<NotificationHealthStatus>((ref) {
+  final lifecycle = AppLifecycleListener(onResume: () => ref.invalidateSelf());
+  ref.onDispose(lifecycle.dispose);
+  return ref.watch(nativeBridgeProvider).getNotificationHealth();
+});

@@ -14,6 +14,7 @@ import '../qingsong/qingsong_client.dart';
 import '../qingsong/qingsong_config.dart';
 import '../qingsong/qingsong_providers.dart';
 import '../qingsong/qingsong_relay_crypto.dart';
+import '../reminders/notification_health_sheet.dart';
 import '../reminders/notification_service.dart';
 import '../updates/update_dialog.dart';
 import '../updates/update_models.dart';
@@ -47,6 +48,7 @@ class _MorePageState extends ConsumerState<MorePage> {
   Future<void> _requestNotifications() async {
     try {
       await ref.read(notificationServiceProvider).requestPermission();
+      if (mounted) ref.invalidate(notificationHealthProvider);
     } catch (_) {
       // Keep pairing usable without OS notification support.
     }
@@ -400,6 +402,7 @@ class _MorePageState extends ConsumerState<MorePage> {
     final qsSync = ref.watch(qingsongSyncProvider);
     final settings = ref.read(qingsongConfigProvider.notifier);
     final android = !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
+    final health = android ? ref.watch(notificationHealthProvider).asData?.value : null;
     const modes = {'auto': '自动', 'lan': '仅局域网', 'relay': '仅跨网'};
     Widget toggle(
       String title,
@@ -520,6 +523,17 @@ class _MorePageState extends ConsumerState<MorePage> {
           SectionCard(
             child: Column(
               children: [
+                if (android)
+                  _MoreRow(
+                    key: const ValueKey('more_notification_health_row'),
+                    icon: Icons.notifications_active_outlined,
+                    title: '通知与后台体检',
+                    subtitle: notificationHealthSummary(health, qsConfig),
+                    onTap: () {
+                      ref.invalidate(notificationHealthProvider);
+                      showNotificationHealthSheet(context);
+                    },
+                  ),
                 toggle(
                   '新日程与定时汇总弹窗',
                   qsConfig.pushAlertEnabled,

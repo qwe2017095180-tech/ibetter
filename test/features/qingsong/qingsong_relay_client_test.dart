@@ -132,7 +132,7 @@ void main() {
 
   test('matches replies, sends one atomic sync and triggers remote organize', () async {
     expect((await relay.ping()).version, '1.4.0');
-    expect(box.requests.first['version'], '1.7.5');
+    expect(box.requests.first['version'], '1.7.6');
     final snapshot = await relay.syncAll(
       createItems: const [
         AgendaItem(id: 1, date: '2026-12-18', title: '实验报告', clientId: 'ib-a', minutesOfDay: 1080),

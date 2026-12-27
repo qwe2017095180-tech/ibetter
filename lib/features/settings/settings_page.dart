@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show defaultTargetPlatform, kIsWeb, TargetPlatform;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
@@ -11,6 +12,7 @@ import '../../core/prefs/app_prefs.dart';
 import '../../core/providers.dart';
 import '../../core/widgets/common.dart';
 import '../me/edit_profile_sheet.dart';
+import '../reminders/notification_health_sheet.dart';
 import '../reminders/notification_service.dart';
 import 'widgets/backup_sheet.dart';
 import 'widgets/style_preview_widgets.dart';
@@ -119,6 +121,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
       builder: (ctx) => AlertDialog(
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
         title: const Text('收不到推送？排查方案'),
+        scrollable: true,
         content: const Text(
           '1. 系统设置 → 应用管理 → 轻松打卡 → 通知权限：确认已开启允许通知。\n'
           '2. 电池管理：将「轻松打卡」设为「无限制 / 允许后台运行」，避免后台被系统清理。\n'
@@ -131,6 +134,14 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
             onPressed: () => Navigator.of(ctx).pop(),
             child: const Text('关闭'),
           ),
+          if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android)
+            TextButton(
+              onPressed: () {
+                Navigator.of(ctx).pop();
+                showNotificationHealthSheet(context);
+              },
+              child: const Text('通知与后台体检'),
+            ),
           FilledButton(
             onPressed: () async {
               final ok = await ref.read(notificationServiceProvider).showTestNotification();

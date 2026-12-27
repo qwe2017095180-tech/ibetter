@@ -16,6 +16,7 @@ AgendaItem _agendaFromRow(AgendaRow r) => AgendaItem(
       category: normalizeNoticeCategory(r.category),
       origin: r.origin,
       isDone: r.isDone,
+      isHidden: r.isHidden,
       source: r.source == 1 ? AgendaSource.qingsong : AgendaSource.local,
       clientId: r.clientId,
       remoteId: r.remoteId,

@@ -49,6 +49,7 @@ class AgendaItem {
     this.category = defaultAgendaCategory,
     this.origin = '',
     this.isDone = false,
+    this.isHidden = false,
     this.source = AgendaSource.local,
     this.remoteId,
     this.syncToRemote = false,
@@ -71,6 +72,7 @@ class AgendaItem {
   /// 来源说明，如轻松日程里的群名。
   final String origin;
   final bool isDone;
+  final bool isHidden;
   final AgendaSource source;
 
   /// 本地唯一 id，上行到轻松日程时作为 externalId。

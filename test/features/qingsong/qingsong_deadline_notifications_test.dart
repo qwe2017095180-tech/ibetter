@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' show debugDefaultTargetPlatformOverride, TargetPlatform;
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:ibetter/domain/models/qingsong_notice.dart';
@@ -43,10 +44,13 @@ void main() {
       expect(adapter.scheduledCalls.first.payload, 'qingsong:a');
       expect(
         adapter.scheduledCalls.every(
-          (c) => c.androidScheduleMode == AndroidScheduleMode.exactAllowWhileIdle,
+          (c) => c.androidScheduleMode == AndroidScheduleMode.alarmClock,
         ),
         isTrue,
       );
+      final details = adapter.scheduledCalls.first.notificationDetails.android!;
+      expect(details.visibility, NotificationVisibility.public);
+      expect(details.category, AndroidNotificationCategory.reminder);
       adapter.canScheduleExactResult = false;
       adapter.scheduledCalls.clear();
       await service.syncQingsongDeadlines(
@@ -59,12 +63,33 @@ void main() {
         AndroidScheduleMode.inexactAllowWhileIdle,
       );
       adapter.canScheduleExactResult = true;
+      adapter.attemptedModes.clear();
+      adapter.throwPlatformExceptionOnAlarmClock = true;
+      adapter.throwPlatformExceptionOnExact = true;
       await service.syncQingsongDeadlines(
-        List.generate(80, (i) => QingsongNotice(id: '$i', title: '任务', deadline: '2026-12-18')),
+        const [QingsongNotice(id: 'a', title: '课', deadline: '2026-12-17 13:00')],
+        enabled: true,
+        reminderMinutes: [30],
+      );
+      expect(adapter.attemptedModes, [
+        AndroidScheduleMode.alarmClock,
+        AndroidScheduleMode.exactAllowWhileIdle,
+        AndroidScheduleMode.inexactAllowWhileIdle,
+      ]);
+      adapter.throwPlatformExceptionOnAlarmClock = false;
+      adapter.throwPlatformExceptionOnExact = false;
+      debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      final many = List.generate(80, (i) => QingsongNotice(id: '$i', title: '任务', deadline: '2026-12-18'));
+      await service.syncQingsongDeadlines(
+        many,
         enabled: true,
         reminderMinutes: [15],
       );
       expect(adapter.pending, hasLength(60));
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      await service.syncQingsongDeadlines(many, enabled: true, reminderMinutes: [15]);
+      expect(adapter.pending, hasLength(80));
       await service.syncQingsongDeadlines([], enabled: false, reminderMinutes: []);
       expect(adapter.pending, isEmpty);
       await service.showQingsongPushNotification(

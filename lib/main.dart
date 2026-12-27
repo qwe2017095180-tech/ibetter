@@ -19,6 +19,17 @@ Future<void> main() async {
     final notifications = container.read(notificationServiceProvider);
     await notifications.init();
     unawaited(_resyncReminders(container, notifications));
+    // Granting special access does not upgrade the existing inexact alarms.
+    // Rebuild them on return from Settings without waiting for a cold start.
+    bool? lastExactAccess;
+    container.listen(notificationHealthProvider, (_, next) {
+      final health = next.asData?.value;
+      if (health == null || !health.available) return;
+      if (lastExactAccess != null && lastExactAccess != health.exactAlarmAllowed) {
+        unawaited(_resyncReminders(container, notifications));
+      }
+      lastExactAccess = health.exactAlarmAllowed;
+    });
   } catch (e, st) {
     debugPrint('Notification init failed: $e\n$st');
   }
@@ -38,22 +49,14 @@ Future<void> _resyncReminders(
       enabled: prefs.reportReminderEnabled,
       minutesOfDay: prefs.reportReminderMinutes,
     );
-    final qsConfig = await container.read(qingsongConfigStoreProvider).load();
-    final cachedNotices = await container.read(qingsongNoticeCacheStoreProvider).load();
-    await notifications.syncQingsongDeadlines(
-      cachedNotices,
-      enabled: qsConfig.deadlineReminderEnabled,
-      reminderMinutes: qsConfig.deadlineReminderMinutes,
-    );
-    await container.read(nativeBridgeProvider).syncNativeDeadlineState(
-      enabled: qsConfig.deadlineReminderEnabled,
-      reminderMinutes: qsConfig.deadlineReminderMinutes,
-      scheduledDeadlines: activeDeadlineMap(
-        cachedNotices,
-        enabled: qsConfig.deadlineReminderEnabled,
-      ),
-    );
   } catch (e, st) {
     debugPrint('Notification resync failed: $e\n$st');
+  }
+  try {
+    // Load the PC cache through its provider and merge all local rows, even
+    // when a habit or report could not be scheduled.
+    await container.read(qingsongNoticesProvider.notifier).resyncDeadlines();
+  } catch (e, st) {
+    debugPrint('Agenda reminder resync failed: $e\n$st');
   }
 }

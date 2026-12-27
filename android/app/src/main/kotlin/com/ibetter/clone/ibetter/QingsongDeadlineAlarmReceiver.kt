@@ -15,7 +15,7 @@ class QingsongDeadlineAlarmReceiver : BroadcastReceiver() {
         val deadline = intent?.getStringExtra("deadline")?.trim().orEmpty()
         val notificationId = intent?.getIntExtra("notificationId", 0) ?: 0
         if (noticeId.isEmpty() || title.isEmpty()) return
-        if (!QingsongBackgroundStore.isNoticeActiveInCache(appContext, noticeId)) return
+        if (!QingsongBackgroundStore.isNoticeActiveInCache(appContext, noticeId, deadline)) return
         runCatching {
             QingsongBackgroundStore.postAgendaNotification(
                 context = appContext,

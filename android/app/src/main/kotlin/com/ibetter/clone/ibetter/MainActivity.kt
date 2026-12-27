@@ -1,13 +1,18 @@
 package com.ibetter.clone.ibetter
 
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
+import android.os.PowerManager
 import android.provider.Settings
 import android.util.Log
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.FileProvider
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -205,10 +210,18 @@ class MainActivity : FlutterActivity() {
                         }
                         result.success(open)
                     }
-                    "isIgnoringBatteryOptimizations" -> result.success(runCatching {
-                        Build.VERSION.SDK_INT < 23 || (getSystemService(POWER_SERVICE) as android.os.PowerManager)
-                            .isIgnoringBatteryOptimizations(packageName)
-                    }.getOrDefault(false))
+                    "getNotificationHealth" -> result.success(runCatching { notificationHealth() }.getOrNull())
+                    "openNotificationSettings" -> result.success(openNotificationSettings(call.argument("channelId")))
+                    "openExactAlarmSettings" -> result.success(
+                        (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                            launchSettings(Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, appUri))) ||
+                            openApplicationDetails(),
+                    )
+                    "openAutoStartSettings" -> result.success(openAutoStartSettings())
+                    "scheduleNativeTestAlarm" -> result.success(runCatching {
+                        scheduleTestAlarm(call.argument<Int>("delaySeconds") ?: 15)
+                    }.getOrElse { mapOf("ok" to false, "exact" to false, "triggerAt" to 0L) })
+                    "isIgnoringBatteryOptimizations" -> result.success(ignoringBatteryOptimizations())
                     "openBatteryOptimizationSettings" -> result.success(runCatching {
                         if (Build.VERSION.SDK_INT >= 23) {
                             val direct = runCatching {
@@ -306,6 +319,111 @@ class MainActivity : FlutterActivity() {
                     else -> result.notImplemented()
                 }
             }
+    }
+
+    private val appUri: Uri get() = Uri.parse("package:$packageName")
+
+    private fun ignoringBatteryOptimizations(): Boolean = runCatching {
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.M ||
+            (getSystemService(POWER_SERVICE) as PowerManager).isIgnoringBatteryOptimizations(packageName)
+    }.getOrDefault(false)
+
+    private fun notificationHealth(): Map<String, Any> {
+        val prefs = QingsongBackgroundStore.prefs(this)
+        val result = mutableMapOf<String, Any>(
+            "notificationsEnabled" to NotificationManagerCompat.from(this).areNotificationsEnabled(),
+            "agendaChannelEnabled" to true,
+            "agendaChannelHighPriority" to true,
+            "habitChannelEnabled" to true,
+            "habitChannelHighPriority" to true,
+            "exactAlarmAllowed" to QingsongBackgroundStore.canScheduleExactAlarms(this),
+            "ignoringBatteryOptimizations" to ignoringBatteryOptimizations(),
+            "realtimeServiceRunning" to QingsongPushForegroundService.isRunning,
+            "realtimeServiceStale" to QingsongPushForegroundService.isStale(),
+            "lastBackgroundPollAt" to prefs.getLong("lastBackgroundPollAt", 0L),
+            "lastBackgroundSuccessAt" to prefs.getLong("lastBackgroundSuccessAt", 0L),
+            "lastBackgroundError" to prefs.getString("lastBackgroundError", "").orEmpty(),
+            "manufacturer" to Build.MANUFACTURER,
+            "sdkInt" to Build.VERSION.SDK_INT,
+        )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val manager = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+            for ((key, id) in listOf("agenda" to QingsongBackgroundStore.CHANNEL, "habit" to "habit_reminders")) {
+                val channel = manager.getNotificationChannel(id) ?: continue
+                result["${key}ChannelEnabled"] = channel.importance != NotificationManager.IMPORTANCE_NONE
+                result["${key}ChannelHighPriority"] = channel.importance >= NotificationManager.IMPORTANCE_HIGH
+                result["${key}ChannelSilent"] = channel.sound == null
+            }
+        }
+        return result
+    }
+
+    private fun launchSettings(intent: Intent): Boolean = runCatching {
+        startActivity(intent)
+        true
+    }.getOrDefault(false)
+
+    private fun openApplicationDetails() =
+        launchSettings(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, appUri))
+
+    private fun openNotificationSettings(channelId: String?): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            if (!channelId.isNullOrBlank() && launchSettings(
+                    Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+                        .putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+                        .putExtra(Settings.EXTRA_CHANNEL_ID, channelId),
+                )
+            ) return true
+            if (launchSettings(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                    .putExtra(Settings.EXTRA_APP_PACKAGE, packageName))
+            ) return true
+        }
+        return openApplicationDetails()
+    }
+
+    private fun openAutoStartSettings(): Boolean {
+        // These activities vary by firmware and some are private. Try only the
+        // matching vendor and fall back on both missing and denied activities.
+        val pages = when (Build.MANUFACTURER.lowercase()) {
+            "xiaomi", "redmi", "poco" -> listOf(
+                "com.miui.securitycenter" to "com.miui.permcenter.autostart.AutoStartManagementActivity",
+            )
+            "huawei", "honor" -> listOf(
+                "com.huawei.systemmanager" to "com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity",
+                "com.huawei.systemmanager" to "com.huawei.systemmanager.optimize.process.ProtectActivity",
+                "com.hihonor.systemmanager" to "com.hihonor.systemmanager.startupmgr.ui.StartupNormalAppListActivity",
+            )
+            "oppo", "realme", "oneplus" -> listOf(
+                "com.oplus.safecenter" to "com.oplus.safecenter.startupapp.StartupAppListActivity",
+                "com.coloros.safecenter" to "com.coloros.safecenter.permission.startup.StartupAppListActivity",
+                "com.oppo.safe" to "com.oppo.safe.permission.startup.StartupAppListActivity",
+            )
+            "vivo", "iqoo" -> listOf(
+                "com.vivo.permissionmanager" to "com.vivo.permissionmanager.activity.BgStartUpManagerActivity",
+                "com.iqoo.secure" to "com.iqoo.secure.ui.phoneoptimize.BgStartUpManager",
+            )
+            "samsung" -> listOf(
+                "com.samsung.android.lool" to "com.samsung.android.sm.ui.battery.BatteryActivity",
+            )
+            else -> emptyList()
+        }
+        return pages.any { (pkg, activity) ->
+            launchSettings(Intent().setComponent(ComponentName(pkg, activity)))
+        } || openApplicationDetails()
+    }
+
+    private fun scheduleTestAlarm(delaySeconds: Int): Map<String, Any> {
+        val triggerAt = System.currentTimeMillis() + delaySeconds.coerceIn(1, 86400) * 1000L
+        val pending = PendingIntent.getBroadcast(
+            this, 77906, Intent(this, QingsongTestAlarmReceiver::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val scheduled = QingsongBackgroundStore.scheduleAlarmClockOrFallback(this, triggerAt, pending)
+        return mapOf(
+            "ok" to (scheduled != QingsongBackgroundStore.AlarmResult.FAILED),
+            "exact" to (scheduled == QingsongBackgroundStore.AlarmResult.EXACT),
+            "triggerAt" to triggerAt,
+        )
     }
 
     override fun onNewIntent(intent: Intent) {

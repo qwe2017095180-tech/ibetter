@@ -20,6 +20,10 @@ const _agendaDetails = NotificationDetails(
     _agendaName,
     importance: Importance.high,
     priority: Priority.high,
+    enableVibration: true,
+    playSound: true,
+    visibility: NotificationVisibility.public,
+    category: AndroidNotificationCategory.reminder,
   ),
   iOS: DarwinNotificationDetails(),
   macOS: DarwinNotificationDetails(),
@@ -122,6 +126,8 @@ abstract class NotificationSchedulerAdapter {
 
   Future<bool> canScheduleExactNotifications();
 
+  Future<bool> requestExactAlarmsPermission();
+
   Future<bool> requestDarwinPermissions({
     required bool alert,
     required bool badge,
@@ -184,6 +190,13 @@ class FlutterLocalNotificationsAdapter implements NotificationSchedulerAdapter {
         ?.canScheduleExactNotifications();
     return allowed ?? false;
   }
+
+  @override
+  Future<bool> requestExactAlarmsPermission() async =>
+      await _plugin
+          .resolvePlatformSpecificImplementation<AndroidFlutterLocalNotificationsPlugin>()
+          ?.requestExactAlarmsPermission() ??
+      false;
 
   @override
   Future<bool> requestDarwinPermissions({
@@ -281,6 +294,10 @@ class LocalNotificationService implements NotificationService {
       channelDescription: habitRemindersChannelDescription,
       importance: Importance.high,
       priority: Priority.high,
+      enableVibration: true,
+      playSound: true,
+      visibility: NotificationVisibility.public,
+      category: AndroidNotificationCategory.reminder,
     ),
     iOS: DarwinNotificationDetails(),
     macOS: DarwinNotificationDetails(),
@@ -310,7 +327,7 @@ class LocalNotificationService implements NotificationService {
     try {
       final allowed = await _adapter.canScheduleExactNotifications();
       return allowed
-          ? AndroidScheduleMode.exactAllowWhileIdle
+          ? AndroidScheduleMode.alarmClock
           : AndroidScheduleMode.inexactAllowWhileIdle;
     } catch (_) {
       return AndroidScheduleMode.inexactAllowWhileIdle;
@@ -327,30 +344,26 @@ class LocalNotificationService implements NotificationService {
     String? payload,
     AndroidScheduleMode? mode,
   }) async {
-    final selectedMode = mode ?? await _resolveAndroidScheduleMode();
-    try {
-      await _adapter.zonedSchedule(
-        id: id,
-        title: title,
-        body: body,
-        scheduledDate: scheduledDate,
-        notificationDetails: notificationDetails,
-        androidScheduleMode: selectedMode,
-        matchDateTimeComponents: matchDateTimeComponents,
-        payload: payload,
-      );
-    } on PlatformException {
-      if (selectedMode == AndroidScheduleMode.inexactAllowWhileIdle) rethrow;
-      await _adapter.zonedSchedule(
-        id: id,
-        title: title,
-        body: body,
-        scheduledDate: scheduledDate,
-        notificationDetails: notificationDetails,
-        androidScheduleMode: AndroidScheduleMode.inexactAllowWhileIdle,
-        matchDateTimeComponents: matchDateTimeComponents,
-        payload: payload,
-      );
+    var selected = mode ?? await _resolveAndroidScheduleMode();
+    while (true) {
+      try {
+        await _adapter.zonedSchedule(
+          id: id,
+          title: title,
+          body: body,
+          scheduledDate: scheduledDate,
+          notificationDetails: notificationDetails,
+          androidScheduleMode: selected,
+          matchDateTimeComponents: matchDateTimeComponents,
+          payload: payload,
+        );
+        return;
+      } on PlatformException {
+        if (selected == AndroidScheduleMode.inexactAllowWhileIdle) rethrow;
+        selected = selected == AndroidScheduleMode.alarmClock
+            ? AndroidScheduleMode.exactAllowWhileIdle
+            : AndroidScheduleMode.inexactAllowWhileIdle;
+      }
     }
   }
 
@@ -387,6 +400,8 @@ class LocalNotificationService implements NotificationService {
         habitRemindersChannelName,
         description: habitRemindersChannelDescription,
         importance: Importance.high,
+        enableVibration: true,
+        playSound: true,
       ),
     );
     await _adapter.createAndroidChannel(
@@ -394,6 +409,8 @@ class LocalNotificationService implements NotificationService {
         qingsongAgendaChannelId,
         _agendaName,
         importance: Importance.high,
+        enableVibration: true,
+        playSound: true,
       ),
     );
     _initialized = true;
@@ -601,7 +618,9 @@ class LocalNotificationService implements NotificationService {
       return time != 0 ? time : a.notice.id.compareTo(b.notice.id);
     });
     final scheduleMode = await _resolveAndroidScheduleMode();
-    for (final item in pending.take(60)) {
+    // Keep the limited Darwin pending-notification budget separate from Android.
+    final targets = defaultTargetPlatform == TargetPlatform.android ? pending : pending.take(60);
+    for (final item in targets) {
       final n = item.notice;
       var id = 70000000 + agendaNotificationHash('${n.id}:${item.minutes}') % 1000000;
       while (!used.add(id)) {

@@ -17,14 +17,29 @@ import java.util.Calendar
 
 internal object QingsongBackgroundStore {
     private const val TAG = "QingsongBg"
-    private const val CHANNEL = "qingsong_agenda_reminders"
+    const val CHANNEL = "qingsong_agenda_reminders"
     private const val POLL_ALARM_REQUEST_CODE = 77903
+    private const val RECOVERY_ALARM_REQUEST_CODE = 77905
     private const val POLL_INTERVAL_MS = 15 * 60 * 1000L
     private const val DEADLINE_ID_BASE = 73000000
     private val DEADLINE_REGEX = Regex("""^(\d{4})-(\d{2})-(\d{2})(?: (\d{2}):(\d{2}))?$""")
 
     fun prefs(context: Context) = context.getSharedPreferences("qingsong_bg_prefs", Context.MODE_PRIVATE)
     private fun cache(context: Context) = AtomicFile(File(context.filesDir, "qingsong_bg_notices.json"))
+
+    @Synchronized
+    fun recordBackgroundCheck(context: Context, secret: String, url: String, error: String? = null) {
+        val prefs = prefs(context)
+        if (secret != prefs.getString("relaySecret", "") || url != prefs.getString("relayUrl", "")) return
+        val now = System.currentTimeMillis()
+        val editor = prefs.edit().putLong("lastBackgroundPollAt", now)
+        // null denotes an attempt, empty a successful HTTP response or SSE frame.
+        if (error != null) {
+            editor.putString("lastBackgroundError", error)
+            if (error.isEmpty()) editor.putLong("lastBackgroundSuccessAt", now)
+        }
+        editor.apply()
+    }
 
     private fun ids(context: Context): List<String> = runCatching {
         val data = JSONArray(prefs(context).getString("notifiedPushIds", "[]") ?: "[]")
@@ -45,14 +60,51 @@ internal object QingsongBackgroundStore {
     private fun pendingIntentFlags(base: Int): Int =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) base or PendingIntent.FLAG_IMMUTABLE else base
 
-    internal fun scheduleExactOrInexactAlarm(
+    enum class AlarmResult { EXACT, INEXACT, FAILED }
+
+    fun canScheduleExactAlarms(context: Context): Boolean {
+        val alarms = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return false
+        return Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+            runCatching { alarms.canScheduleExactAlarms() }.getOrDefault(false)
+    }
+
+    fun scheduleAlarmClockOrFallback(
         context: Context,
         triggerAtMs: Long,
         pendingIntent: PendingIntent,
-    ) {
-        val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
-        val canExact = Build.VERSION.SDK_INT < Build.VERSION_CODES.S || alarmManager.canScheduleExactAlarms()
-        if (canExact) {
+    ): AlarmResult = scheduleAlarm(context, triggerAtMs, pendingIntent, userVisible = true)
+
+    private fun scheduleExactOrInexactAlarm(
+        context: Context,
+        triggerAtMs: Long,
+        pendingIntent: PendingIntent,
+    ): AlarmResult = scheduleAlarm(context, triggerAtMs, pendingIntent, userVisible = false)
+
+    private fun scheduleAlarm(
+        context: Context,
+        triggerAtMs: Long,
+        pendingIntent: PendingIntent,
+        userVisible: Boolean,
+    ): AlarmResult {
+        val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
+            ?: return AlarmResult.FAILED
+        if (canScheduleExactAlarms(context)) {
+            if (userVisible) {
+                val scheduled = runCatching {
+                    val showApp = PendingIntent.getActivity(
+                        context,
+                        77904,
+                        Intent(context, MainActivity::class.java)
+                            .putExtra("open_tab", "qingsong")
+                            .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP),
+                        pendingIntentFlags(PendingIntent.FLAG_UPDATE_CURRENT),
+                    )
+                    alarmManager.setAlarmClock(
+                        AlarmManager.AlarmClockInfo(triggerAtMs, showApp), pendingIntent,
+                    )
+                }.onFailure { Log.w(TAG, "Alarm clock rejected, trying exact alarm", it) }
+                if (scheduled.isSuccess) return AlarmResult.EXACT
+            }
             val ok = runCatching {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                     alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMs, pendingIntent)
@@ -60,22 +112,24 @@ internal object QingsongBackgroundStore {
                     alarmManager.setExact(AlarmManager.RTC_WAKEUP, triggerAtMs, pendingIntent)
                 }
             }.onFailure { Log.w(TAG, "Exact alarm failed, falling back to inexact", it) }.isSuccess
-            if (ok) return
+            if (ok) return AlarmResult.EXACT
         }
-        runCatching {
+        val scheduled = runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                 alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMs, pendingIntent)
             } else {
                 alarmManager.set(AlarmManager.RTC_WAKEUP, triggerAtMs, pendingIntent)
             }
         }.onFailure { Log.w(TAG, "Inexact alarm scheduling failed", it) }
+        return if (scheduled.isSuccess) AlarmResult.INEXACT else AlarmResult.FAILED
     }
 
     internal fun scheduleNextPollAlarm(context: Context, delayMs: Long = POLL_INTERVAL_MS) {
         val intent = Intent(context, QingsongPollAlarmReceiver::class.java)
         val pending = PendingIntent.getBroadcast(
             context,
-            POLL_ALARM_REQUEST_CODE,
+            // Do not let onDestroy's regular watchdog overwrite a short recovery alarm.
+            if (delayMs < POLL_INTERVAL_MS) RECOVERY_ALARM_REQUEST_CODE else POLL_ALARM_REQUEST_CODE,
             intent,
             pendingIntentFlags(PendingIntent.FLAG_UPDATE_CURRENT),
         )
@@ -85,13 +139,10 @@ internal object QingsongBackgroundStore {
     internal fun cancelPollAlarm(context: Context) {
         val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
         val intent = Intent(context, QingsongPollAlarmReceiver::class.java)
-        val pending = PendingIntent.getBroadcast(
-            context,
-            POLL_ALARM_REQUEST_CODE,
-            intent,
-            pendingIntentFlags(PendingIntent.FLAG_NO_CREATE),
-        )
-        if (pending != null) {
+        for (code in listOf(POLL_ALARM_REQUEST_CODE, RECOVERY_ALARM_REQUEST_CODE)) {
+            val pending = PendingIntent.getBroadcast(
+                context, code, intent, pendingIntentFlags(PendingIntent.FLAG_NO_CREATE),
+            ) ?: continue
             alarmManager.cancel(pending)
             pending.cancel()
         }
@@ -142,7 +193,7 @@ internal object QingsongBackgroundStore {
             .putBoolean("realtimeEnabled", args["realtimeEnabled"] == true)
             .putBoolean("pushAlertEnabled", args["pushAlertEnabled"] == true)
             .putString("notifiedPushIds", JSONArray(seen.distinct().takeLast(100)).toString()).apply()
-        schedule(context, reconnect = changed)
+        schedule(context, reconnect = changed || QingsongPushForegroundService.isStale())
     }
 
     @Synchronized
@@ -170,7 +221,10 @@ internal object QingsongBackgroundStore {
                 if (id.isNotBlank() && deadline.isNotBlank()) obj.put(id, deadline)
             }
         }
-        editor.putString("dartScheduledDeadlines", obj.toString()).apply()
+        val overrides = (args["locallyOverriddenIds"] as? List<*>)?.filterIsInstance<String>().orEmpty()
+        editor.putString("dartScheduledDeadlines", obj.toString())
+            .putStringSet("locallyOverriddenIds", overrides.toSet())
+            .apply()
     }
 
     fun schedule(
@@ -186,23 +240,21 @@ internal object QingsongBackgroundStore {
             if (reconnect) action = QingsongPushForegroundService.ACTION_RECONNECT
         }
         // Android 15+ prohibits starting dataSync from BOOT_COMPLETED.
-        val started = if (!realtime) {
+        if (!realtime) {
             runCatching { context.stopService(service) }
-            false
-        } else if (skipForeground || (boot && Build.VERSION.SDK_INT >= 35)) {
-            false
-        } else if (QingsongPushForegroundService.isRunning && !reconnect) {
-            true
-        } else {
+        } else if (!skipForeground && !(boot && Build.VERSION.SDK_INT >= 35) &&
+            (!QingsongPushForegroundService.isRunning || reconnect)
+        ) {
             runCatching {
-                if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(service) != null
-                else context.startService(service) != null
-            }.onFailure { Log.w(TAG, "Failed to start foreground push service", it) }.getOrDefault(false)
+                if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(service)
+                else context.startService(service)
+            }.onFailure { Log.w(TAG, "Failed to start foreground push service", it) }
         }
-        val periodicEnabled = paired &&
-            (prefs.getBoolean("backgroundSyncEnabled", false) || (realtime && !started))
+        // A running service can have a silent TCP connection. Keep the watchdog
+        // armed even when the user only opted into real-time delivery.
+        val periodicEnabled = paired && (prefs.getBoolean("backgroundSyncEnabled", false) || realtime)
         QingsongSyncJobService.schedule(context, periodicEnabled)
-        if (periodicEnabled && !started) {
+        if (periodicEnabled) {
             scheduleNextPollAlarm(context)
         } else {
             cancelPollAlarm(context)
@@ -337,6 +389,9 @@ internal object QingsongBackgroundStore {
 
     @Synchronized
     fun rearmNativeDeadlineAlarmsFromCache(context: Context) {
+        // Dart cancels native alarms after importing a snapshot. An old mailbox
+        // file should not recreate them on boot or when the clock changes.
+        if (prefs(context).getString("nativeDeadlineAlarmIds", "[]") == "[]") return
         val notices = runCatching {
             JSONObject(cache(context).readFully().toString(Charsets.UTF_8)).optJSONArray("notices")
         }.getOrNull() ?: return
@@ -384,6 +439,7 @@ internal object QingsongBackgroundStore {
         val minutesList = deadlineMinutes(context)
         if (minutesList.isEmpty()) return
         val dartCovered = dartScheduledDeadlines(context)
+        val overridden = prefs.getStringSet("locallyOverriddenIds", emptySet()).orEmpty()
         val now = System.currentTimeMillis()
         val candidates = mutableListOf<NativeDeadlineAlarm>()
         for (i in 0 until notices.length()) {
@@ -394,7 +450,7 @@ internal object QingsongBackgroundStore {
             val title = if (n.isNull("title")) "" else n.optString("title").trim()
             val deadline = if (n.isNull("deadline")) "" else n.optString("deadline").trim()
             if (id.isEmpty() || title.isEmpty() || deadline.isEmpty()) continue
-            if (dartCovered.optString(id) == deadline) continue
+            if (id in overridden || dartCovered.optString(id) == deadline) continue
             val dueMs = parseDeadlineMillis(deadline) ?: continue
             for (mins in minutesList) {
                 val triggerAt = dueMs - mins * 60_000L
@@ -424,25 +480,30 @@ internal object QingsongBackgroundStore {
                 intent,
                 pendingIntentFlags(PendingIntent.FLAG_UPDATE_CURRENT),
             )
-            scheduleExactOrInexactAlarm(context, item.triggerAtMs, pending)
-            scheduledIds.put(reqCode)
+            if (scheduleAlarmClockOrFallback(context, item.triggerAtMs, pending) != AlarmResult.FAILED) {
+                scheduledIds.put(reqCode)
+            }
         }
         prefs.edit().putString("nativeDeadlineAlarmIds", scheduledIds.toString()).apply()
     }
 
     @Synchronized
-    fun isNoticeActiveInCache(context: Context, noticeId: String): Boolean {
+    fun isNoticeActiveInCache(context: Context, noticeId: String, deadline: String): Boolean {
+        val prefs = prefs(context)
+        if (noticeId in prefs.getStringSet("locallyOverriddenIds", emptySet()).orEmpty() ||
+            dartScheduledDeadlines(context).optString(noticeId) == deadline
+        ) return false
         val notices = runCatching {
             JSONObject(cache(context).readFully().toString(Charsets.UTF_8)).optJSONArray("notices")
-        }.getOrNull() ?: return true
+        }.getOrNull() ?: return false
         for (i in 0 until notices.length()) {
             val n = notices.optJSONObject(i) ?: continue
             if (n.optString("id") == noticeId) {
                 val status = n.optString("status", "new")
-                return status != "done" && status != "skip"
+                return status != "done" && status != "skip" && n.optString("deadline").trim() == deadline
             }
         }
-        return true
+        return false
     }
 
     @Suppress("DEPRECATION")
@@ -457,7 +518,10 @@ internal object QingsongBackgroundStore {
         val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val builder = if (Build.VERSION.SDK_INT >= 26) {
             manager.createNotificationChannel(
-                NotificationChannel(CHANNEL, "日程与截止提醒", NotificationManager.IMPORTANCE_HIGH),
+                NotificationChannel(CHANNEL, "日程与截止提醒", NotificationManager.IMPORTANCE_HIGH).apply {
+                    enableVibration(true)
+                    lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+                },
             )
             Notification.Builder(context, CHANNEL)
         } else {
@@ -479,6 +543,9 @@ internal object QingsongBackgroundStore {
             builder.setSmallIcon(R.mipmap.ic_launcher)
                 .setContentTitle(title)
                 .setContentText(body)
+                .setVisibility(Notification.VISIBILITY_PUBLIC)
+                .setCategory(Notification.CATEGORY_REMINDER)
+                .setDefaults(Notification.DEFAULT_ALL)
                 .setStyle(Notification.BigTextStyle().bigText(body))
                 .setContentIntent(pending)
                 .setAutoCancel(true)

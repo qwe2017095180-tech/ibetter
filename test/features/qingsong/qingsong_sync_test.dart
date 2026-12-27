@@ -10,6 +10,7 @@ import 'package:ibetter/core/providers.dart';
 import 'package:ibetter/features/qingsong/qingsong_config.dart';
 import 'package:ibetter/features/qingsong/qingsong_providers.dart';
 import 'package:ibetter/features/qingsong/qingsong_relay_client.dart';
+import 'package:ibetter/features/qingsong/qingsong_relay_crypto.dart';
 import 'package:ibetter/features/qingsong/qingsong_notice_cache.dart';
 import 'package:ibetter/features/reminders/notification_service.dart';
 import 'package:ibetter/core/db/app_database.dart';
@@ -22,6 +23,7 @@ import 'package:ibetter/features/qingsong/qingsong_sync_service.dart';
 class _CacheBridge extends NativeBridge {
   final claimedIds = <String>[];
   Map<String, String> lastNativeDeadlines = const {};
+  List<String> locallyOverridden = const [];
 
   @override
   Future<Map<String, dynamic>?> readBackgroundNoticesCache() async => {
@@ -45,8 +47,10 @@ class _CacheBridge extends NativeBridge {
     required bool enabled,
     required List<int> reminderMinutes,
     required Map<String, String> scheduledDeadlines,
+    List<String> locallyOverriddenIds = const [],
   }) async {
     lastNativeDeadlines = Map.of(scheduledDeadlines);
+    locallyOverridden = locallyOverriddenIds;
   }
 }
 
@@ -174,6 +178,61 @@ class _FakeQingsongApi implements QingsongApi {
 void main() {
   driftRuntimeOptions.dontWarnAboutMultipleDatabases = true;
 
+  test('merge schedules local rows and respects completion, edits and undated PC tasks', () {
+    const cached = [
+      QingsongNotice(id: 'pc', title: '旧标题', deadline: '2027-01-02 09:00'),
+      QingsongNotice(id: 'done', title: '完成', deadline: '2027-01-02 08:00'),
+      QingsongNotice(id: 'untouched', title: '电脑日程', deadline: '2027-01-05'),
+      QingsongNotice(id: 'undated', title: '无截止', status: 'todo'),
+      QingsongNotice(id: 'skip', title: '已忽略', deadline: '2027-01-05', status: 'skip'),
+      QingsongNotice(id: 'hidden', title: '已隐藏', deadline: '2027-01-05'),
+    ];
+    final merged = mergeReminderNotices(cached, const [
+      AgendaItem(id: 1, clientId: 'a', date: '2027-01-03', title: '手机', note: '备注',
+          minutesOfDay: 495, category: '活动'),
+      AgendaItem(id: 2, clientId: 'b', date: '2027-01-04', title: '新标题', remoteId: 'pc',
+          minutesOfDay: 720),
+      AgendaItem(id: 3, clientId: 'c', date: '2027-01-02', title: '完成', remoteId: 'done',
+          isDone: true),
+      AgendaItem(id: 4, clientId: 'd', date: '2027-02-30', title: '无效日期'),
+      AgendaItem(id: 5, clientId: 'e', date: '2027-01-05', title: '本地完成', isDone: true),
+      AgendaItem(id: 6, clientId: 'f', date: '2027-01-05', title: '无截止', remoteId: 'undated'),
+      AgendaItem(id: 7, clientId: 'g', date: '2027-01-05', title: '已忽略', remoteId: 'skip'),
+      AgendaItem(id: 8, clientId: 'h', date: '2027-01-05', title: '已隐藏', remoteId: 'hidden',
+          isHidden: true),
+      AgendaItem(id: 9, clientId: 'i', date: '2027-01-05', title: '已断开关联', isHidden: true),
+    ]);
+    expect(activeDeadlineMap(merged, enabled: true), {
+      'pc': '2027-01-04 12:00',
+      'untouched': '2027-01-05',
+      'local:1': '2027-01-03 08:15',
+    });
+    expect(merged.singleWhere((n) => n.id == 'pc').title, '新标题');
+    expect(merged.singleWhere((n) => n.id == 'done').isDone, isTrue);
+    final local = merged.singleWhere((n) => n.isLocalOnly);
+    expect([local.title, local.summary, local.detail, local.category, local.status],
+        ['手机', '备注', '备注', '活动', 'todo']);
+    expect(cached.first.title, '旧标题');
+  });
+
+  test('first pairing enables realtime and respects a later opt-out', () async {
+    final store = InMemoryQingsongConfigStore();
+    final container = ProviderContainer(
+      overrides: [qingsongConfigStoreProvider.overrideWithValue(store)],
+    );
+    addTearDown(container.dispose);
+    final notifier = container.read(qingsongConfigProvider.notifier);
+    const payload = QingsongPairingPayload(
+      'QingsongTestVectorSecret20261217', defaultRelayUrl, null, null,
+    );
+    expect((await store.load()).realtimeForegroundService, isFalse);
+    await notifier.pair(payload);
+    expect((await store.load()).realtimeForegroundService, isTrue);
+    await notifier.change((c) => c.copyWith(realtimeForegroundService: false));
+    await notifier.pair(payload);
+    expect((await store.load()).realtimeForegroundService, isFalse);
+  });
+
   test('normalizeQingsongAddress handles bare IP, host:port, and full URL', () {
     expect(normalizeQingsongAddress('192.168.1.8').toString(), 'http://192.168.1.8:7790');
     expect(normalizeQingsongAddress('192.168.1.8:8000').toString(), 'http://192.168.1.8:8000');
@@ -196,6 +255,65 @@ void main() {
     });
 
     tearDown(() => db.close());
+
+    test('local deadline changes synchronize the native and Dart plans without a PC', () async {
+      final bridge = _CacheBridge();
+      final notifications = _Notifications();
+      final cache = MemoryQingsongNoticeCacheStore();
+      final container = ProviderContainer(overrides: [
+        databaseProvider.overrideWithValue(db),
+        nativeBridgeProvider.overrideWithValue(bridge),
+        notificationServiceProvider.overrideWithValue(notifications),
+        qingsongConfigStoreProvider.overrideWithValue(InMemoryQingsongConfigStore()),
+        qingsongNoticeCacheStoreProvider.overrideWithValue(cache),
+      ]);
+      addTearDown(container.dispose);
+      final id = await repo.create(const AgendaDraft(date: '2027-01-03', title: '出发'));
+      final notifier = container.read(qingsongNoticesProvider.notifier);
+      await notifier.resyncDeadlines();
+      expect(notifications.planned, ['local:$id']);
+      expect(bridge.lastNativeDeadlines, {'local:$id': '2027-01-03'});
+      final notice = QingsongNotice(id: 'local:$id', title: '出发');
+      await notifier.edit(notice, const AgendaDraft(
+        date: '2027-01-04', title: '改期', minutesOfDay: 610,
+      ));
+      expect(bridge.lastNativeDeadlines, {notice.id: '2027-01-04 10:10'});
+      await notifier.updateNoticeStatus(notice, 'done');
+      expect(bridge.lastNativeDeadlines, isEmpty);
+      await notifier.updateNoticeStatus(notice, 'todo');
+      expect(bridge.lastNativeDeadlines, {notice.id: '2027-01-04 10:10'});
+      await notifier.remove(notice, deleteRemote: false);
+      expect(bridge.lastNativeDeadlines, isEmpty);
+      expect(await cache.load(), isEmpty);
+    });
+
+    test('offline PC edits, completion and hiding block obsolete native alarms', () async {
+      const notice = QingsongNotice(id: 'pc', title: '开会', deadline: '2027-01-03 11:00');
+      await service.merge(const RelaySnapshot(notices: [notice], serverTime: 101));
+      final bridge = _CacheBridge();
+      final cache = MemoryQingsongNoticeCacheStore([notice]);
+      final container = ProviderContainer(overrides: [
+        databaseProvider.overrideWithValue(db),
+        nativeBridgeProvider.overrideWithValue(bridge),
+        notificationServiceProvider.overrideWithValue(_Notifications()),
+        qingsongConfigStoreProvider.overrideWithValue(InMemoryQingsongConfigStore()),
+        qingsongNoticeCacheStoreProvider.overrideWithValue(cache),
+      ]);
+      addTearDown(container.dispose);
+      final notifier = container.read(qingsongNoticesProvider.notifier);
+      await notifier.edit(notice, const AgendaDraft(
+        date: '2027-01-04', title: '改期', minutesOfDay: 720,
+      ));
+      expect(bridge.lastNativeDeadlines, {'pc': '2027-01-04 12:00'});
+      expect(bridge.locallyOverridden, ['pc']);
+      await notifier.updateNoticeStatus((await cache.load()).single, 'done');
+      expect(bridge.lastNativeDeadlines, isEmpty);
+      expect(bridge.locallyOverridden, ['pc']);
+      await notifier.remove(notice, deleteRemote: false);
+      expect(bridge.lastNativeDeadlines, isEmpty);
+      expect(bridge.locallyOverridden, ['pc']);
+      expect(await cache.load(), isEmpty);
+    });
 
     test('merges native snapshots and deduplicates foreground alerts', () async {
       const config = QingsongConfig(relaySecret: 'QingsongTestVectorSecret20261217');

@@ -40,6 +40,47 @@ QingsongApi _client(Ref ref, QingsongConfig c) {
   return QingsongAdaptiveClient(c, lan: lan);
 }
 
+/// Keep local-only reminders out of the PC cache. A linked row without a cached
+/// notice may have been hidden on this phone, so never resurrect it here.
+List<QingsongNotice> mergeReminderNotices(
+  List<QingsongNotice> cached,
+  List<AgendaItem> localItems,
+) {
+  final merged = {for (final n in cached) if (!n.isLocalOnly) n.id: n};
+  for (final item in localItems) {
+    final remoteId = item.remoteId;
+    if (item.isHidden) {
+      if (remoteId != null) merged.remove(remoteId);
+      continue;
+    }
+    final valid = parseDeadline(item.date)?.date == item.date &&
+        (item.minutesOfDay == null || (item.minutesOfDay! >= 0 && item.minutesOfDay! < 1440));
+    if (remoteId != null) {
+      final notice = merged[remoteId];
+      if (notice == null || notice.isSkipped) continue;
+      // Undated PC tasks use their creation date for display only.
+      merged[remoteId] = notice.copyWith(
+        title: item.title,
+        deadline: notice.deadline == null ? null : item.deadline,
+        clearDeadline: !valid,
+        status: item.isDone ? 'done' : (item.dirty && notice.isDone ? 'todo' : notice.status),
+      );
+    } else if (!item.isDone && valid) {
+      final id = 'local:${item.id}';
+      merged[id] = QingsongNotice(
+        id: id,
+        title: item.title,
+        summary: item.note,
+        detail: item.note,
+        category: item.category,
+        deadline: item.deadline,
+        status: 'todo',
+      );
+    }
+  }
+  return merged.values.toList(growable: false);
+}
+
 Map<String, String> activeDeadlineMap(List<QingsongNotice> notices, {required bool enabled}) {
   if (!enabled) return const {};
   return {
@@ -49,12 +90,17 @@ Map<String, String> activeDeadlineMap(List<QingsongNotice> notices, {required bo
   };
 }
 
+Future<void> resyncAllAgendaDeadlines(Ref ref) =>
+    ref.read(qingsongNoticesProvider.notifier).resyncDeadlines();
+
 Future<void> _deadlines(Ref ref, List<QingsongNotice> notices, QingsongConfig c) async {
   try {
+    final localItems = await ref.read(agendaRepositoryProvider).getAll();
+    final merged = mergeReminderNotices(notices, localItems);
     await ref
         .read(notificationServiceProvider)
         .syncQingsongDeadlines(
-          notices,
+          merged,
           enabled: c.deadlineReminderEnabled,
           reminderMinutes: c.deadlineReminderMinutes,
         );
@@ -63,7 +109,16 @@ Future<void> _deadlines(Ref ref, List<QingsongNotice> notices, QingsongConfig c)
         .syncNativeDeadlineState(
           enabled: c.deadlineReminderEnabled,
           reminderMinutes: c.deadlineReminderMinutes,
-          scheduledDeadlines: activeDeadlineMap(notices, enabled: c.deadlineReminderEnabled),
+          scheduledDeadlines: activeDeadlineMap(merged, enabled: c.deadlineReminderEnabled),
+          // A delayed native snapshot must not reinstate an alarm for an
+          // offline edit, completion or deletion still waiting for the PC.
+          locallyOverriddenIds: {
+            ...c.hiddenNoticeIds,
+            ...c.pendingDeleteIds,
+            for (final edit in c.pendingNoticeEdits) edit.id,
+            for (final item in localItems)
+              if ((item.dirty || item.isHidden) && item.remoteId != null) item.remoteId!,
+          }.toList(),
         );
   } catch (_) {
     // Missing notification permissions or a platform plugin must not undo a sync.
@@ -130,7 +185,7 @@ class QingsongConfigNotifier extends AsyncNotifier<QingsongConfig> {
     await configureNative(current);
     if (before.deadlineReminderEnabled != current.deadlineReminderEnabled ||
         before.deadlineReminderMinutes != current.deadlineReminderMinutes) {
-      await _deadlines(ref, await ref.read(qingsongNoticesProvider.future), current);
+      await resyncAllAgendaDeadlines(ref);
     }
   }
 
@@ -141,6 +196,7 @@ class QingsongConfigNotifier extends AsyncNotifier<QingsongConfig> {
       address: payload.lanAddress ?? '',
       token: payload.lanToken ?? '',
       connectionMode: 'auto',
+      realtimeForegroundService: c.hasRelayConfig ? c.realtimeForegroundService : true,
       clearLastSyncAt: true,
     ),
   );
@@ -199,6 +255,19 @@ class QingsongNoticesNotifier extends AsyncNotifier<List<QingsongNotice>> {
   @override
   Future<List<QingsongNotice>> build() => ref.watch(qingsongNoticeCacheStoreProvider).load();
 
+  Future<void> resyncDeadlines({bool requestPermission = false}) async {
+    final config = await ref.read(qingsongConfigProvider.future);
+    await _deadlines(ref, await future, config);
+    if (!requestPermission || !ref.mounted) return;
+    if (!config.deadlineReminderEnabled) return;
+    try {
+      // The plugin checks for an existing grant before showing an OS prompt.
+      await ref.read(notificationServiceProvider).requestPermission();
+    } catch (_) {
+      // The local save is independent of OS notification support.
+    }
+  }
+
   Future<void> replaceFromSync(List<QingsongNotice> notices) async {
     final copy = List<QingsongNotice>.unmodifiable(notices);
     state = AsyncData(copy);
@@ -236,9 +305,7 @@ class QingsongNoticesNotifier extends AsyncNotifier<List<QingsongNotice>> {
       final entry=mapNoticeToAgenda(updated);
       if(entry!=null)await repo.applyMergePlan(MergePlan(inserts:[entry]));
     }
-    if(remote){
-      await _deadlines(ref,await future,await ref.read(qingsongConfigProvider.future));
-    }
+    await resyncDeadlines();
   }
 
   Future<void> remove(QingsongNotice notice,{required bool deleteRemote})async{
@@ -247,21 +314,21 @@ class QingsongNoticesNotifier extends AsyncNotifier<List<QingsongNotice>> {
       await ref.read(qingsongConfigProvider.future);
       await ref.read(qingsongConfigProvider.notifier).hide(notice.id,deleteRemote:deleteRemote);
       await replaceFromSync((await future).where((n)=>n.id!=notice.id).toList());
-      await _deadlines(ref,await future,await ref.read(qingsongConfigProvider.future));
     }
     if(item!=null)await ref.read(agendaRepositoryProvider).delete(item.id);
+    await resyncDeadlines();
   }
 
   Future<void> reflectCompletion(String remoteId, bool done) async {
     final notices = await future;
     final notice = notices.where((n) => n.id == remoteId).firstOrNull;
-    if (notice == null) return;
+    if (notice == null) return resyncDeadlines();
     final updated=notice.copyWith(status: done ? 'done' : 'todo',updatedAt:ref.read(nowProvider)().millisecondsSinceEpoch);
     if((await ref.read(qingsongConfigProvider.future)).pendingNoticeEdits.any((n)=>n.id==remoteId)){
       await ref.read(qingsongConfigProvider.notifier).queueEdit(updated);
     }
     await _replaceItem(updated);
-    await _deadlines(ref, await future, await ref.read(qingsongConfigProvider.future));
+    await resyncDeadlines();
   }
 
   Future<void> _replaceItem(QingsongNotice updated) async {
@@ -280,7 +347,8 @@ class QingsongNoticesNotifier extends AsyncNotifier<List<QingsongNotice>> {
     if (notice.isLocalOnly) {
       final localId = int.tryParse(notice.id.substring(6));
       if (localId != null) {
-        await repo.setDone(localId, nextStatus == 'done');
+        await repo.setDone(localId, nextStatus == 'done' || nextStatus == 'skip');
+        await resyncDeadlines();
       }
       return null;
     }
@@ -350,6 +418,7 @@ class QingsongNoticesNotifier extends AsyncNotifier<List<QingsongNotice>> {
     final localId = int.tryParse(notice.id.substring(6));
     if (localId != null) {
       await ref.read(agendaRepositoryProvider).delete(localId);
+      await resyncDeadlines();
     }
   }
 }
@@ -573,7 +642,7 @@ class QingsongSyncController extends Notifier<QingsongSyncState> {
     await ref.read(qingsongNoticesProvider.notifier).replaceFromSync(result.fetchedNotices);
     final c = await ref.read(qingsongConfigProvider.future);
     final sent = await _alerts(c, result.pushAlerts, catchUp: catchUp || result.fromOfflineMailbox);
-    await _deadlines(ref, result.fetchedNotices, c);
+    await resyncAllAgendaDeadlines(ref);
     final now = ref.read(nowProvider)().millisecondsSinceEpoch;
     await ref.read(qingsongConfigProvider.notifier).recordSnapshot(result, transport, now, sent);
     unawaited(ref.read(nativeBridgeProvider).refreshQingsongWidget());

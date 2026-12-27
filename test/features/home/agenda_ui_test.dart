@@ -19,6 +19,26 @@ import 'package:ibetter/features/qingsong/qingsong_providers.dart';
 import 'package:ibetter/features/reminders/notification_service.dart';
 import 'package:material_ui/material_ui.dart';
 
+class _AgendaReminders extends NoopNotificationService {
+  final plans = <List<QingsongNotice>>[];
+  int permissionRequests = 0;
+
+  @override
+  Future<bool> requestPermission() async {
+    permissionRequests++;
+    return true;
+  }
+
+  @override
+  Future<void> syncQingsongDeadlines(
+    List<QingsongNotice> notices, {
+    required bool enabled,
+    required List<int> reminderMinutes,
+  }) async {
+    plans.add(enabled ? notices : []);
+  }
+}
+
 class _StubQingsongApi implements QingsongApi {
   final List<QingsongNotice> notices;
   final List<AgendaItem> uploaded = [];
@@ -111,6 +131,7 @@ void main() {
   Widget buildApp({
     QingsongConfig config = const QingsongConfig(),
     QingsongApi? api,
+    NotificationService? notifications,
     AppPrefs prefs = const AppPrefs(),
   }) {
     final router = GoRouter(
@@ -127,7 +148,7 @@ void main() {
       overrides: [
         databaseProvider.overrideWithValue(db),
         appPrefsStoreProvider.overrideWithValue(MemoryAppPrefsStore(prefs)),
-        notificationServiceProvider.overrideWithValue(NoopNotificationService()),
+        notificationServiceProvider.overrideWithValue(notifications ?? NoopNotificationService()),
         todayProvider.overrideWithValue(fixedToday),
         nowProvider.overrideWithValue(() => DateTime(2026, 11, 25, 10, 0)),
         qingsongConfigStoreProvider.overrideWithValue(InMemoryQingsongConfigStore(config)),
@@ -144,7 +165,8 @@ void main() {
   }
 
   testWidgets('add today agenda via sheet, toggle done, and delete via long press', (tester) async {
-    await tester.pumpWidget(buildApp());
+    final reminders = _AgendaReminders();
+    await tester.pumpWidget(buildApp(notifications: reminders));
     await tester.pumpAndSettle();
 
     expect(find.text('即将截止'), findsOneWidget);
@@ -172,6 +194,9 @@ void main() {
 
     final saved = await tester.runAsync(() => agendaRepo.watchByDate('2026-11-25').first);
     final id = saved!.single.id;
+    expect(reminders.permissionRequests, 1);
+    expect(reminders.plans.single.single.id, 'local:$id');
+    expect(reminders.plans.single.single.deadline, '2026-11-25');
 
     // Open detail sheet, verify note is visible there, then edit title and category.
     await tester.tap(find.byKey(ValueKey('agenda_tile_$id')));
@@ -184,6 +209,7 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('agenda_submit_button')));
     await tester.pumpAndSettle();
     expect(find.text('交线代作业'), findsOneWidget);
+    expect(reminders.plans.last.single.title, '交线代作业');
 
     // Toggle done checkbox.
     await tester.tap(find.byKey(ValueKey('agenda_checkbox_$id')));
@@ -195,6 +221,27 @@ void main() {
     expect(updated?.isDone, isTrue);
     expect(updated?.title, '交线代作业');
     expect(updated?.category, '作业');
+    expect(reminders.plans.last, isEmpty);
+
+    final container = ProviderScope.containerOf(tester.element(find.byType(HomePage)), listen: false);
+    final notices = container.read(qingsongNoticesProvider.notifier);
+    final local = reminders.plans.first.single;
+    await notices.updateNoticeStatus(local, 'todo');
+    await tester.pumpAndSettle();
+    expect(reminders.plans.last.single.id, local.id);
+    await notices.updateNoticeStatus(local, 'done');
+    await tester.pumpAndSettle();
+    expect(reminders.plans.last, isEmpty);
+    await notices.updateNoticeStatus(local, 'todo');
+    await tester.pumpAndSettle();
+    expect(reminders.plans.last.single.id, local.id);
+    await tester.longPress(find.byKey(ValueKey('agenda_tile_$id')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('删除'));
+    await tester.pumpAndSettle();
+    expect(reminders.plans.last, isEmpty);
+    expect(await tester.runAsync(() => agendaRepo.getById(id)), isNull);
+    expect(reminders.permissionRequests, 1);
 
     await disposeTree(tester);
   });

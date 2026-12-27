@@ -225,7 +225,7 @@ class QingsongRelayClient implements QingsongRelayExtensions {
   @override
   Future<QingsongPing> ping() async {
     try {
-      final data = await _request('ping', 'pong', {'client': 'ibetter', 'version': '1.7.5'});
+      final data = await _request('ping', 'pong', {'client': 'ibetter', 'version': '1.7.6'});
       return QingsongPing(version: data['version']?.toString() ?? '?', protocol: 2);
     } on TimeoutException {
       await _offline();

@@ -158,7 +158,9 @@ class _AddAgendaSheetState extends ConsumerState<_AddAgendaSheet> {
         await ref.read(qingsongNoticesProvider.notifier).edit(notice,draft,clearDeadline:_noDeadline);
         if(mounted && !notice.isLocalOnly)unawaited(_push(ref,ScaffoldMessenger.of(context)));
       }else{
+        final reminders = ref.read(qingsongNoticesProvider.notifier);
         await ref.read(agendaRepositoryProvider).create(draft);
+        await reminders.resyncDeadlines(requestPermission: true);
         if(mounted && _syncToRemote)unawaited(ref.read(qingsongSyncProvider.notifier).sync(silent:true));
       }
       if (mounted) Navigator.of(context).pop(true);

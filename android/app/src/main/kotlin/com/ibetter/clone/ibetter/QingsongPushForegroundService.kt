@@ -3,6 +3,7 @@ package com.ibetter.clone.ibetter
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
@@ -11,6 +12,7 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.os.Build
 import android.os.IBinder
+import android.os.SystemClock
 import android.util.Log
 import kotlin.concurrent.thread
 
@@ -19,6 +21,11 @@ class QingsongPushForegroundService : Service() {
         private const val TAG = "QingsongRealtime"
         const val ACTION_RECONNECT = "com.ibetter.clone.ibetter.ACTION_QINGSONG_RECONNECT"
         @Volatile var isRunning = false
+            private set
+        @Volatile private var lastActivityElapsed = 0L
+
+        fun isStale(): Boolean = isRunning &&
+            SystemClock.elapsedRealtime() - lastActivityElapsed > 4 * 60_000L
     }
 
     private val channel = "qingsong_realtime_status"
@@ -38,16 +45,27 @@ class QingsongPushForegroundService : Service() {
         val builder = if (Build.VERSION.SDK_INT >= 26) {
             val manager = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
             manager.createNotificationChannel(
-                NotificationChannel(channel, "日程实时同步", NotificationManager.IMPORTANCE_LOW).apply {
+                NotificationChannel(channel, "日程实时同步", NotificationManager.IMPORTANCE_MIN).apply {
                     setSound(null, null)
                     enableVibration(false)
+                    setShowBadge(false)
+                    lockscreenVisibility = Notification.VISIBILITY_SECRET
                 },
             )
             Notification.Builder(this, channel)
         } else {
-            Notification.Builder(this).setPriority(Notification.PRIORITY_LOW)
+            Notification.Builder(this).setPriority(Notification.PRIORITY_MIN)
         }
+        val open = PendingIntent.getActivity(
+            this, 77902,
+            Intent(this, MainActivity::class.java)
+                .putExtra("open_tab", "qingsong")
+                .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
         val status = builder.setSmallIcon(R.mipmap.ic_launcher).setOngoing(true)
+            .setContentIntent(open).setOnlyAlertOnce(true)
+            .setVisibility(Notification.VISIBILITY_SECRET)
             .setContentTitle("轻松日程").setContentText("正在接收电脑的加密推送").build()
         if (Build.VERSION.SDK_INT >= 29) {
             startForeground(77902, status, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
@@ -60,12 +78,12 @@ class QingsongPushForegroundService : Service() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N || networkCallback != null) return
         val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
         hadNetworkLoss = false
-        networkRegisteredAt = android.os.SystemClock.elapsedRealtime()
+        networkRegisteredAt = SystemClock.elapsedRealtime()
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
                 val prev = lastNetwork
                 lastNetwork = network
-                val elapsed = android.os.SystemClock.elapsedRealtime() - networkRegisteredAt
+                val elapsed = SystemClock.elapsedRealtime() - networkRegisteredAt
                 if ((hadNetworkLoss || prev != null || elapsed >= 1500L) && prev != network) {
                     hadNetworkLoss = false
                     requestReconnect()
@@ -123,22 +141,25 @@ class QingsongPushForegroundService : Service() {
         }
         stopping = false
         reconnectRequested = false
+        lastActivityElapsed = SystemClock.elapsedRealtime()
         isRunning = true
-        QingsongBackgroundStore.cancelPollAlarm(applicationContext)
+        QingsongBackgroundStore.scheduleNextPollAlarm(applicationContext)
         registerNetworkMonitor()
         worker = thread(name = "QingsongSSE", isDaemon = true) {
             var delay = 3000L
             try {
                 while (!stopping && prefs.getBoolean("realtimeEnabled", false)) {
                     reconnectRequested = false
-                    val mailbox = QingsongMailbox(applicationContext)
+                    val mailbox = QingsongMailbox(applicationContext) {
+                        lastActivityElapsed = SystemClock.elapsedRealtime()
+                    }
                     currentMailbox = mailbox
-                    val start = android.os.SystemClock.elapsedRealtime()
+                    val start = SystemClock.elapsedRealtime()
                     runCatching { mailbox.read(true) }
                         .onFailure { Log.w(TAG, "Realtime SSE disconnected", it) }
                     currentMailbox = null
                     if (stopping) break
-                    if (reconnectRequested || android.os.SystemClock.elapsedRealtime() - start > 60000L) {
+                    if (reconnectRequested || SystemClock.elapsedRealtime() - start > 60000L) {
                         delay = 3000L
                     }
                     if (reconnectRequested) {
@@ -156,14 +177,23 @@ class QingsongPushForegroundService : Service() {
                 }
             } finally {
                 currentMailbox = null
-                isRunning = false
                 worker = null
                 if (!stopping) {
+                    isRunning = false
                     stopSelf()
                 }
             }
         }
         return START_STICKY
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        val prefs = QingsongBackgroundStore.prefs(this)
+        if (prefs.getBoolean("realtimeEnabled", false) && !prefs.getString("relaySecret", "").isNullOrBlank()) {
+            QingsongBackgroundStore.scheduleNextPollAlarm(applicationContext, delayMs = 15_000L)
+            QingsongSyncJobService.schedule(applicationContext, enabled = true)
+        }
+        super.onTaskRemoved(rootIntent)
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {

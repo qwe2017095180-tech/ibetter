@@ -20,11 +20,15 @@ class QingsongPollAlarmReceiver : BroadcastReceiver() {
             QingsongBackgroundStore.cancelPollAlarm(appContext)
             return
         }
-        if (QingsongPushForegroundService.isRunning) {
-            QingsongBackgroundStore.cancelPollAlarm(appContext)
+        val running = QingsongPushForegroundService.isRunning
+        val stale = running && QingsongPushForegroundService.isStale()
+        if (running && !stale) {
+            QingsongBackgroundStore.scheduleNextPollAlarm(appContext)
             return
         }
-        QingsongBackgroundStore.scheduleNextPollAlarm(appContext)
+        // Rearm before networking. If Android blocks a background service start
+        // (including after a dataSync timeout), the short poll still runs.
+        QingsongBackgroundStore.schedule(appContext, reconnect = stale)
         val pendingResult = goAsync()
         val pm = appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
         val wakeLock = runCatching {
@@ -38,8 +42,8 @@ class QingsongPollAlarmReceiver : BroadcastReceiver() {
                 runCatching {
                     QingsongMailbox(appContext).read(
                         live = false,
-                        connectTimeoutMs = 5000,
-                        readTimeoutMs = 6000,
+                        connectTimeoutMs = 3000,
+                        readTimeoutMs = 4000,
                     )
                 }.onFailure { Log.w("QingsongPollAlarm", "Background alarm poll failed", it) }
             } finally {

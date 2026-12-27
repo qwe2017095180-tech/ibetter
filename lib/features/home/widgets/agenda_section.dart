@@ -35,10 +35,12 @@ class AgendaSection extends ConsumerWidget {
       unawaited(HapticFeedback.lightImpact());
     }
     final context = ref.context;
+    final reminders = ref.read(qingsongNoticesProvider.notifier);
     await ref.read(agendaRepositoryProvider).setDone(item.id, !item.isDone);
-    if (!context.mounted) return;
     if (item.remoteId != null) {
-      await ref.read(qingsongNoticesProvider.notifier).reflectCompletion(item.remoteId!, !item.isDone);
+      await reminders.reflectCompletion(item.remoteId!, !item.isDone);
+    } else {
+      await reminders.resyncDeadlines();
     }
     if (!context.mounted) return;
     final config = ref.read(qingsongConfigProvider).asData?.value;

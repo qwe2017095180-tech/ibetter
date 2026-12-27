@@ -9,11 +9,17 @@ import android.content.Context
 import android.net.Uri
 import android.util.Log
 import org.json.JSONObject
+import java.net.ConnectException
 import java.net.HttpURLConnection
+import java.net.SocketTimeoutException
 import java.net.URL
+import java.net.UnknownHostException
 import kotlin.concurrent.thread
 
-internal class QingsongMailbox(private val context: Context) {
+internal class QingsongMailbox(
+    private val context: Context,
+    private val onActivity: () -> Unit = {},
+) {
     @Volatile private var connection: HttpURLConnection? = null
     @Volatile private var stopped = false
 
@@ -30,16 +36,34 @@ internal class QingsongMailbox(private val context: Context) {
         val prefs = QingsongBackgroundStore.prefs(context)
         val secret = prefs.getString("relaySecret", null)?.takeIf { it.isNotBlank() } ?: return true
         val url = prefs.getString("relayUrl", null)?.takeIf { it.isNotBlank() } ?: return true
-        val material = QingsongRelayCrypto.deriveRelayMaterial(secret)
-        val storedCursor = prefs.getString("lastEventId", null)?.trim().orEmpty()
-        val firstSince = storedCursor.takeIf { it.isNotEmpty() } ?: "12h"
-        val status = readOnce(live, material, secret, url, firstSince, connectTimeoutMs, readTimeoutMs)
-        if (status == 400 && storedCursor.isNotEmpty() && !stopped) {
-            QingsongBackgroundStore.clearEventCursor(context, secret, url)
-            val retryStatus = readOnce(live, material, secret, url, "12h", connectTimeoutMs, readTimeoutMs)
-            return retryStatus in 200..299 || retryStatus == 429
+        QingsongBackgroundStore.recordBackgroundCheck(context, secret, url)
+        try {
+            val material = QingsongRelayCrypto.deriveRelayMaterial(secret)
+            val cursor = prefs.getString("lastEventId", null)?.trim().orEmpty()
+            var status = readOnce(live, material, secret, url, cursor.ifEmpty { "12h" }, connectTimeoutMs, readTimeoutMs)
+            if (status == 400 && cursor.isNotEmpty() && !stopped) {
+                QingsongBackgroundStore.clearEventCursor(context, secret, url)
+                status = readOnce(live, material, secret, url, "12h", connectTimeoutMs, readTimeoutMs)
+            }
+            if (!stopped && status !in 200..299) {
+                val error = if (status == 429) "HTTP 429，服务器限流" else "HTTP $status"
+                QingsongBackgroundStore.recordBackgroundCheck(context, secret, url, error)
+            }
+            // Show rate limiting in diagnostics, without requesting a tight JobScheduler retry.
+            return status in 200..299 || status == 429
+        } catch (e: Exception) {
+            if (!stopped) {
+                // Exception messages can contain the private mailbox URL.
+                val reason = when (e) {
+                    is SocketTimeoutException -> "网络连接或读取超时"
+                    is UnknownHostException -> "无网络或无法解析服务器地址"
+                    is ConnectException -> "无法连接服务器"
+                    else -> "后台检查失败（${e.javaClass.simpleName}）"
+                }
+                QingsongBackgroundStore.recordBackgroundCheck(context, secret, url, reason)
+            }
+            throw e
         }
-        return status in 200..299 || status == 429
     }
 
     private fun readOnce(
@@ -65,10 +89,15 @@ internal class QingsongMailbox(private val context: Context) {
             if (stopped) return 200
             val code = request.responseCode
             if (stopped || code !in 200..299) return code
+            QingsongBackgroundStore.recordBackgroundCheck(context, secret, url, "")
             val chunks = QingsongRelayCrypto.ChunkAssembler()
             request.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
                 while (!stopped && !Thread.currentThread().isInterrupted) {
                     val line = reader.readLine() ?: break
+                    if (stopped) break
+                    if (line.isBlank()) continue
+                    onActivity()
+                    if (live) QingsongBackgroundStore.recordBackgroundCheck(context, secret, url, "")
                     val text = line.removePrefix("data:").trimStart()
                     if (!text.startsWith("{")) continue
                     val event = runCatching { JSONObject(text) }.getOrNull() ?: continue
@@ -100,6 +129,9 @@ class QingsongSyncJobService : JobService() {
     private var active: QingsongMailbox? = null
 
     override fun onStartJob(params: JobParameters): Boolean {
+        if (QingsongPushForegroundService.isRunning && !QingsongPushForegroundService.isStale()) {
+            return false
+        }
         val mailbox = QingsongMailbox(applicationContext)
         active = mailbox
         thread(name = "QingsongPoll") {

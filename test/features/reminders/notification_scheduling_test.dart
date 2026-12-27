@@ -45,7 +45,9 @@ class FakeNotificationSchedulerAdapter implements NotificationSchedulerAdapter {
   final List<AndroidNotificationChannel> createdChannels = [];
   bool androidPermissionResult = true;
   bool canScheduleExactResult = true;
+  bool throwPlatformExceptionOnAlarmClock = false;
   bool throwPlatformExceptionOnExact = false;
+  final attemptedModes = <AndroidScheduleMode>[];
   bool darwinPermissionResult = true;
   int androidPermissionCalls = 0;
   int exactPermissionCheckCalls = 0;
@@ -83,6 +85,9 @@ class FakeNotificationSchedulerAdapter implements NotificationSchedulerAdapter {
   }
 
   @override
+  Future<bool> requestExactAlarmsPermission() async => canScheduleExactResult;
+
+  @override
   Future<bool> requestDarwinPermissions({
     required bool alert,
     required bool badge,
@@ -103,8 +108,9 @@ class FakeNotificationSchedulerAdapter implements NotificationSchedulerAdapter {
     DateTimeComponents? matchDateTimeComponents,
     String? payload,
   }) async {
-    if (throwPlatformExceptionOnExact &&
-        androidScheduleMode == AndroidScheduleMode.exactAllowWhileIdle) {
+    attemptedModes.add(androidScheduleMode);
+    if ((throwPlatformExceptionOnAlarmClock && androidScheduleMode == AndroidScheduleMode.alarmClock) ||
+        (throwPlatformExceptionOnExact && androidScheduleMode == AndroidScheduleMode.exactAllowWhileIdle)) {
       throw PlatformException(code: 'exact_alarms_not_permitted');
     }
     scheduledCalls.add(
@@ -276,6 +282,11 @@ void main() {
       expect(adapter.createdChannels.last.id,qingsongAgendaChannelId);
       expect(adapter.createdChannels.first.id, 'habit_reminders');
       expect(adapter.createdChannels.first.name, '打卡提醒');
+      for (final channel in adapter.createdChannels) {
+        expect(channel.importance, Importance.high);
+        expect(channel.enableVibration, isTrue);
+        expect(channel.playSound, isTrue);
+      }
     });
 
     test('inactive habit cancels existing notifications and schedules nothing', () async {
@@ -343,15 +354,34 @@ void main() {
       expect(dailyCall.title, '阅读');
       expect(dailyCall.body, '该打卡啦！');
       expect(dailyCall.payload, 'habit:2');
-      expect(dailyCall.androidScheduleMode, AndroidScheduleMode.exactAllowWhileIdle);
+      expect(dailyCall.androidScheduleMode, AndroidScheduleMode.alarmClock);
+      expect(dailyCall.notificationDetails.android?.visibility, NotificationVisibility.public);
+      expect(dailyCall.notificationDetails.android?.category, AndroidNotificationCategory.reminder);
       expect(dailyCall.matchDateTimeComponents, DateTimeComponents.time);
       expect(dailyCall.scheduledDate, tz.TZDateTime.utc(2026, 11, 24, 9, 0));
 
       for (final weekdayCall in adapter.scheduledCalls.skip(1)) {
         expect(weekdayCall.matchDateTimeComponents, DateTimeComponents.dayOfWeekAndTime);
-        expect(weekdayCall.androidScheduleMode, AndroidScheduleMode.exactAllowWhileIdle);
+        expect(weekdayCall.androidScheduleMode, AndroidScheduleMode.alarmClock);
         expect(weekdayCall.payload, 'habit:2');
       }
+    });
+
+    test('weekly report and test prefer alarm clock, then idle-capable exact alarms', () async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      await service.syncReportReminder(enabled: true, minutesOfDay: 540);
+      expect(await service.showTestNotification(), isTrue);
+      expect(adapter.attemptedModes, [AndroidScheduleMode.alarmClock, AndroidScheduleMode.alarmClock]);
+      adapter.attemptedModes.clear();
+      adapter.throwPlatformExceptionOnAlarmClock = true;
+      await service.syncReportReminder(enabled: true, minutesOfDay: 540);
+      expect(adapter.attemptedModes, [
+        AndroidScheduleMode.alarmClock,
+        AndroidScheduleMode.exactAllowWhileIdle,
+      ]);
+      expect(adapter.scheduledCalls.last.id, weeklyReportNotificationId);
+      expect(adapter.scheduledCalls.last.androidScheduleMode, AndroidScheduleMode.exactAllowWhileIdle);
     });
 
     test('syncHabit and showTestNotification fall back to inexactAllowWhileIdle when exact alarms are denied or throw', () async {
@@ -361,9 +391,12 @@ void main() {
         Reminder(id: 20, habitId: 3, minutesOfDay: 9 * 60, weekdaysMask: allWeekdaysMask, enabled: true),
       ]);
       expect(adapter.scheduledCalls.single.androidScheduleMode, AndroidScheduleMode.inexactAllowWhileIdle);
+      expect(adapter.attemptedModes, [AndroidScheduleMode.inexactAllowWhileIdle]);
 
       adapter.scheduledCalls.clear();
+      adapter.attemptedModes.clear();
       adapter.canScheduleExactResult = true;
+      adapter.throwPlatformExceptionOnAlarmClock = true;
       adapter.throwPlatformExceptionOnExact = true;
       debugDefaultTargetPlatformOverride = TargetPlatform.android;
       try {
@@ -372,6 +405,11 @@ void main() {
         debugDefaultTargetPlatformOverride = null;
       }
       expect(adapter.scheduledCalls.single.id, testNotificationId);
+      expect(adapter.attemptedModes, [
+        AndroidScheduleMode.alarmClock,
+        AndroidScheduleMode.exactAllowWhileIdle,
+        AndroidScheduleMode.inexactAllowWhileIdle,
+      ]);
       expect(adapter.scheduledCalls.single.androidScheduleMode, AndroidScheduleMode.inexactAllowWhileIdle);
     });
 
