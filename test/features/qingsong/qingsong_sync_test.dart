@@ -175,6 +175,82 @@ class _FakeQingsongApi implements QingsongApi {
   }
 }
 
+class _FakeRelayApi implements QingsongRelayExtensions {
+  _FakeRelayApi(this.responseBuilder);
+
+  final RelaySnapshot Function({
+    required String? clientDeviceId,
+    required List<QingsongNotice> relayNotices,
+    required List<SyncTombstone> tombstones,
+    required bool mergeMode,
+  })
+  responseBuilder;
+
+  String? lastClientDeviceId;
+  List<QingsongNotice> lastRelayNotices = const [];
+  List<SyncTombstone> lastTombstones = const [];
+  bool lastMergeMode = false;
+
+  @override
+  String get lastTransport => relayTransport;
+
+  @override
+  Future<RelaySnapshot> syncAll({
+    List<AgendaItem> createItems = const [],
+    List<StatusChange> statusChanges = const [],
+    List<NoticeUpdatePatch> updateItems = const [],
+    List<String> deleteIds = const [],
+    String? clientDeviceId,
+    List<QingsongNotice> relayNotices = const [],
+    List<SyncTombstone> tombstones = const [],
+    bool mergeMode = false,
+  }) async {
+    lastClientDeviceId = clientDeviceId;
+    lastRelayNotices = relayNotices;
+    lastTombstones = tombstones;
+    lastMergeMode = mergeMode;
+    return responseBuilder(
+      clientDeviceId: clientDeviceId,
+      relayNotices: relayNotices,
+      tombstones: tombstones,
+      mergeMode: mergeMode,
+    );
+  }
+
+  @override
+  Future<String> triggerRemoteOrganize({String? extractStrength}) async => 'ok';
+
+  @override
+  Future<Map<String, String>> createItems(List<AgendaItem> items) async => const {};
+
+  @override
+  Future<void> deleteNotice(String remoteId) async {}
+
+  @override
+  Future<List<QingsongNotice>> fetchNotices() async => const [];
+
+  @override
+  Future<QingsongPing> ping() async => const QingsongPing(version: '1.5.0', protocol: 2);
+
+  @override
+  Future<QingsongNotice?> setNoticeStatus(String remoteId, String status) async => null;
+
+  @override
+  Future<void> setStatus(String remoteId, {required bool done}) async {}
+
+  @override
+  Future<QingsongNotice?> updateNotice(
+    String remoteId, {
+    String? title,
+    String? deadline,
+    bool clearDeadline = false,
+    String? category,
+    String? note,
+    String? status,
+    int? updatedAt,
+  }) async => null;
+}
+
 void main() {
   driftRuntimeOptions.dontWarnAboutMultipleDatabases = true;
 
@@ -485,6 +561,225 @@ void main() {
       expect(syncedRemote.detail, longNote);
       expect(syncedRemote.summary, longNote.substring(0, 40));
       expect((await repo.getById(localId))!.dirty, isFalse);
+    });
+
+    test('relays Mac cached notices and tombstones to Win without wiping phone todos', () async {
+      const nowMs = 1798000000000;
+      const macKeep = QingsongNotice(
+        id: 'mac-1',
+        title: 'Mac 离线作业',
+        deadline: '2026-12-28 18:00',
+        status: 'todo',
+        updatedAt: nowMs - 2000,
+        originDeviceId: 'pc-mac',
+      );
+      const macStale = QingsongNotice(
+        id: 'mac-stale',
+        title: '将被 Win 墓碑删除',
+        deadline: '2026-12-28 20:00',
+        status: 'todo',
+        updatedAt: nowMs - 3000,
+        originDeviceId: 'pc-mac',
+      );
+      const hiddenNotice = QingsongNotice(
+        id: 'hidden-1',
+        title: '手机已隐藏不应接力',
+        deadline: '2026-12-28',
+        status: 'new',
+        updatedAt: nowMs - 2000,
+      );
+      const pendingDeleteNotice = QingsongNotice(
+        id: 'pending-del',
+        title: '手机待删除不应接力',
+        deadline: '2026-12-28',
+        status: 'new',
+        updatedAt: nowMs - 2000,
+      );
+
+      // Seed local SQLite with both Mac items prior to talking to Win.
+      await service.merge(
+        const RelaySnapshot(
+          notices: [macKeep, macStale],
+          serverTime: nowMs - 2000,
+          syncMode: 'merge',
+          originDeviceId: 'pc-mac',
+        ),
+      );
+      expect((await repo.getAll()).map((i) => i.remoteId).toSet(), {'mac-1', 'mac-stale'});
+
+      const cfg = QingsongConfig(
+        relaySecret: 'QingsongTestVectorSecret20261217',
+        clientDeviceId: 'phone-0123456789abcdef',
+        hiddenNoticeIds: ['hidden-1'],
+        pendingDeleteIds: ['pending-del'],
+        syncTombstones: [SyncTombstone(id: 'mac-del', deletedAt: nowMs - 1000)],
+      );
+      final fakeRelay = _FakeRelayApi(({
+        required clientDeviceId,
+        required relayNotices,
+        required tombstones,
+        required mergeMode,
+      }) {
+        // Simulate Win returning only its own notice + an explicit tombstone for mac-stale.
+        return const RelaySnapshot(
+          notices: [
+            QingsongNotice(
+              id: 'win-1',
+              title: 'Win 新通知',
+              deadline: '2026-12-29 10:00',
+              status: 'new',
+              updatedAt: nowMs,
+              originDeviceId: 'pc-win',
+            ),
+          ],
+          tombstones: [SyncTombstone(id: 'mac-stale', deletedAt: nowMs - 500)],
+          serverTime: nowMs,
+          syncMode: 'merge',
+          originDeviceId: 'pc-win',
+          originDeviceName: 'WinPC',
+        );
+      });
+
+      final relayService = QingsongSyncService(
+        api: fakeRelay,
+        repository: repo,
+        cachedNotices: const [
+          macKeep,
+          macStale,
+          hiddenNotice,
+          pendingDeleteNotice,
+          QingsongNotice(id: 'local:99', title: '本地条目不应接力', status: 'todo'),
+        ],
+        readConfig: () => cfg,
+        nowMs: () => nowMs,
+      );
+
+      final result = await relayService.sync();
+      expect(fakeRelay.lastMergeMode, isTrue);
+      expect(fakeRelay.lastClientDeviceId, 'phone-0123456789abcdef');
+      expect(fakeRelay.lastRelayNotices.map((n) => n.id).toSet(), {'mac-1', 'mac-stale'});
+      expect(fakeRelay.lastTombstones, [const SyncTombstone(id: 'mac-del', deletedAt: nowMs - 1000)]);
+
+      expect(result.isMergeMode, isTrue);
+      expect(result.fetchedNotices.map((n) => n.id).toSet(), {'mac-1', 'win-1'});
+      expect(
+        result.mergedTombstones!.map((t) => t.id).toSet(),
+        {'mac-del', 'mac-stale'},
+      );
+      // mac-1 stays in SQLite despite being absent from Win's response; mac-stale is removed by tombstone.
+      expect((await repo.getAll()).map((i) => i.remoteId).toSet(), {'mac-1', 'win-1'});
+    });
+
+    test('receive merges out-of-order multi-PC snapshots and remote delete persists tombstone', () async {
+      final now = DateTime(2026, 12, 29, 12, 0);
+      final nowMs = now.millisecondsSinceEpoch;
+      const secret = 'QingsongTestVectorSecret20261217';
+      const config = QingsongConfig(relaySecret: secret);
+      final store = InMemoryQingsongConfigStore(config);
+      final cache = MemoryQingsongNoticeCacheStore();
+      final container = ProviderContainer(
+        overrides: [
+          databaseProvider.overrideWithValue(db),
+          nowProvider.overrideWithValue(() => now),
+          nativeBridgeProvider.overrideWithValue(_CacheBridge()),
+          notificationServiceProvider.overrideWithValue(_Notifications()),
+          qingsongConfigStoreProvider.overrideWithValue(store),
+          qingsongNoticeCacheStoreProvider.overrideWithValue(cache),
+        ],
+      );
+      addTearDown(container.dispose);
+
+      // Pair generates a persistent phone-<16hex> clientDeviceId.
+      const payload = QingsongPairingPayload(secret, defaultRelayUrl, null, null);
+      await container.read(qingsongConfigProvider.notifier).pair(payload);
+      final paired = await container.read(qingsongConfigProvider.future);
+      expect(RegExp(r'^phone-[0-9a-f]{16}$').hasMatch(paired.clientDeviceId), isTrue);
+
+      final controller = container.read(qingsongSyncProvider.notifier);
+      // Win arrives first with newer serverTime.
+      await controller.receive(
+        RelaySnapshot(
+          notices: [
+            QingsongNotice(
+              id: 'win-1',
+              title: 'Win 日程',
+              deadline: '2026-12-30',
+              updatedAt: nowMs,
+              originDeviceId: 'pc-win',
+            ),
+          ],
+          serverTime: nowMs,
+          lastEventId: 'ev-win',
+          syncMode: 'merge',
+          originDeviceId: 'pc-win',
+        ),
+        paired,
+      );
+      // Mac arrives second with an EARLIER serverTime: must still merge, not drop.
+      await controller.receive(
+        RelaySnapshot(
+          notices: [
+            QingsongNotice(
+              id: 'mac-1',
+              title: 'Mac 日程',
+              deadline: '2026-12-31',
+              updatedAt: nowMs - 5000,
+              originDeviceId: 'pc-mac',
+            ),
+          ],
+          serverTime: nowMs - 5000,
+          lastEventId: 'ev-mac',
+          syncMode: 'merge',
+          originDeviceId: 'pc-mac',
+        ),
+        paired,
+      );
+
+      final notices = await container.read(qingsongNoticesProvider.future);
+      expect(notices.map((n) => n.id).toSet(), {'win-1', 'mac-1'});
+      expect((await repo.getAll()).map((i) => i.remoteId).toSet(), {'win-1', 'mac-1'});
+      final afterMerge = await container.read(qingsongConfigProvider.future);
+      expect(afterMerge.lastSnapshotAt, nowMs);
+
+      // Explicit remote deletion writes tombstone into QingsongConfig.syncTombstones.
+      final macNotice = notices.singleWhere((n) => n.id == 'mac-1');
+      await container
+          .read(qingsongNoticesProvider.notifier)
+          .remove(macNotice, deleteRemote: true);
+      final afterDelete = await container.read(qingsongConfigProvider.future);
+      expect(afterDelete.syncTombstones.map((t) => t.id), contains('mac-1'));
+      expect((await repo.getAll()).map((i) => i.remoteId), ['win-1']);
+
+      // Switching relaySecret resets syncTombstones while preserving clientDeviceId.
+      final switched = afterDelete.copyWith(
+        relaySecret: 'AnotherValidRelaySecret202612179',
+      );
+      expect(switched.syncTombstones, isEmpty);
+      expect(switched.clientDeviceId, paired.clientDeviceId);
+    });
+
+    test('legacy single-PC snapshot without syncMode preserves original overwrite delete behavior', () async {
+      await service.merge(
+        const RelaySnapshot(
+          notices: [
+            QingsongNotice(id: 'pc-old', title: '旧电脑日程', deadline: '2026-12-28'),
+          ],
+          serverTime: 100,
+        ),
+      );
+      expect((await repo.getAll()).single.remoteId, 'pc-old');
+
+      final next = await service.merge(
+        const RelaySnapshot(
+          notices: [
+            QingsongNotice(id: 'pc-new', title: '新电脑日程', deadline: '2026-12-29'),
+          ],
+          serverTime: 101,
+        ),
+      );
+      expect(next.isMergeMode, isFalse);
+      expect(next.mergedTombstones, isNull);
+      expect((await repo.getAll()).single.remoteId, 'pc-new');
     });
   });
 

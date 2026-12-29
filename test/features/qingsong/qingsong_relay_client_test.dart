@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:ibetter/domain/models/agenda_item.dart';
+import 'package:ibetter/domain/models/qingsong_notice.dart';
 import 'package:ibetter/features/qingsong/qingsong_adaptive_client.dart';
 import 'package:ibetter/features/qingsong/qingsong_client.dart';
 import 'package:ibetter/features/qingsong/qingsong_config.dart';
@@ -71,6 +72,40 @@ class _Mailbox {
           'notices': [notice],
           'ts': 5,
         });
+      } else if (request.uri.queryParameters['since'] == 'live-merge') {
+        await send({
+          'type': 'sync_response',
+          'ok': true,
+          'notices': [notice],
+          'ts': 10,
+        });
+        await send({
+          'type': 'sync_response',
+          'ok': false,
+          'syncMode': 'merge',
+          'originDeviceId': 'pc-win',
+          'notices': [notice],
+          'ts': 11,
+        });
+        await send({
+          'type': 'sync_response',
+          'ok': true,
+          'syncMode': 'merge',
+          'originDeviceId': 'pc-win',
+          'originDeviceName': 'WinPC',
+          'notices': [
+            {
+              'id': 'win-live-1',
+              'title': '第二台电脑延迟响应',
+              'status': 'todo',
+              'deadline': '2026-12-20',
+            },
+          ],
+          'tombstones': [
+            {'id': 'del-1', 'deletedAt': 12},
+          ],
+          'ts': 12,
+        });
       }
       return;
     } else if (path == '/${keys.pc2phoneTopic}/json') {
@@ -132,7 +167,7 @@ void main() {
 
   test('matches replies, sends one atomic sync and triggers remote organize', () async {
     expect((await relay.ping()).version, '1.4.0');
-    expect(box.requests.first['version'], '1.7.6');
+    expect(box.requests.first['version'], '1.8.0');
     final snapshot = await relay.syncAll(
       createItems: const [
         AgendaItem(id: 1, date: '2026-12-18', title: '实验报告', clientId: 'ib-a', minutesOfDay: 1080),
@@ -157,6 +192,9 @@ void main() {
     expect(box.requests.last['statusChanges'], [
       {'id': 'n0', 'status': 'done'},
     ]);
+    expect(box.requests.last.containsKey('syncMode'), isFalse);
+    expect(box.requests.last.containsKey('relayNotices'), isFalse);
+    expect(box.requests.last.containsKey('tombstones'), isFalse);
     expect(snapshot.createdMap, {'ib-a': 'n1'});
     expect(snapshot.notices.single.title, '实验报告');
     expect(await relay.triggerRemoteOrganize(), '开始整理');
@@ -234,5 +272,98 @@ void main() {
     final empty = await relay.fetchMailboxSnapshots(since: '12h');
     expect(empty.hasSnapshot, isFalse);
     expect(empty.lastEventId, isEmpty);
+  });
+
+  test('fetchMailboxSnapshots merges multi-PC snapshots from pc-mac and pc-win', () async {
+    box.online = false;
+    await box.send({
+      'ts': 1000,
+      'type': 'push_snapshot',
+      'syncMode': 'merge',
+      'originDeviceId': 'pc-mac',
+      'originDeviceName': 'MacBook',
+      'notices': [
+        {
+          'id': 'mac-1',
+          'title': 'Mac 微信群通知',
+          'status': 'todo',
+          'deadline': '2026-12-20',
+          'updatedAt': 1000,
+          'originDeviceId': 'pc-mac',
+        },
+        {
+          'id': 'shared-del',
+          'title': '稍后被 Win 删除的卡片',
+          'status': 'new',
+          'deadline': '2026-12-21',
+          'updatedAt': 900,
+          'originDeviceId': 'pc-mac',
+        },
+      ],
+      'tombstones': const <Map<String, dynamic>>[],
+      'push': {'id': 'p-mac', 'title': 'Mac 新日程', 'body': 'Mac 推送'},
+    });
+    await box.send({
+      'ts': 2000,
+      'type': 'push_snapshot',
+      'syncMode': 'merge',
+      'originDeviceId': 'pc-win',
+      'originDeviceName': 'WinPC',
+      'notices': [
+        {
+          'id': 'win-1',
+          'title': 'Win 微信群通知',
+          'status': 'new',
+          'deadline': '2026-12-22',
+          'updatedAt': 2000,
+          'originDeviceId': 'pc-win',
+        },
+      ],
+      'tombstones': [
+        {'id': 'shared-del', 'deletedAt': 1500},
+      ],
+      'push': {'id': 'p-win', 'title': 'Win 新日程', 'body': 'Win 推送'},
+    });
+
+    final merged = await relay.fetchMailboxSnapshots();
+    expect(merged.hasSnapshot, isTrue);
+    expect(merged.fromOfflineMailbox, isTrue);
+    expect(merged.isMergeMode, isTrue);
+    expect(merged.serverTime, 2000);
+    expect(merged.notices.map((n) => n.id).toSet(), {'mac-1', 'win-1'});
+    expect(merged.tombstones, [const SyncTombstone(id: 'shared-del', deletedAt: 1500)]);
+    expect(merged.pushAlerts.map((a) => a.id).toSet(), {'p-mac', 'p-win'});
+  });
+
+  test('syncAll attaches merge relay payload and watchLiveEvents emits merge sync_response', () async {
+    await relay.syncAll(
+      clientDeviceId: 'phone-0123456789abcdef',
+      relayNotices: const [
+        QingsongNotice(
+          id: 'mac-relay-1',
+          title: 'Mac 离线接力任务',
+          deadline: '2026-12-25',
+          status: 'todo',
+          originDeviceId: 'pc-mac',
+        ),
+      ],
+      tombstones: const [SyncTombstone(id: 'del-old', deletedAt: 1798000000000)],
+      mergeMode: true,
+    );
+    final req = box.requests.last;
+    expect(req['syncMode'], 'merge');
+    expect(req['clientDeviceId'], 'phone-0123456789abcdef');
+    expect((req['relayNotices'] as List).single['id'], 'mac-relay-1');
+    expect((req['tombstones'] as List).single['id'], 'del-old');
+
+    final liveMerge = await relay
+        .watchLiveEvents(since: 'live-merge')
+        .first
+        .timeout(const Duration(seconds: 3));
+    expect(liveMerge.isMergeMode, isTrue);
+    expect(liveMerge.originDeviceId, 'pc-win');
+    expect(liveMerge.originDeviceName, 'WinPC');
+    expect(liveMerge.notices.single.id, 'win-live-1');
+    expect(liveMerge.tombstones, [const SyncTombstone(id: 'del-1', deletedAt: 12)]);
   });
 }

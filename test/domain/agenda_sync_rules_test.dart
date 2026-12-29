@@ -206,5 +206,51 @@ void main() {
       expect(allDone.items, isEmpty);
       expect(allDone.allDone, isTrue);
     });
+
+    test('mergeMode keeps missing qingsong items unless explicitly tombstoned', () {
+      const local = [
+        AgendaItem(
+          id: 1,
+          date: '2026-12-28',
+          title: 'Mac 条目（不在 Win 快照中）',
+          clientId: 'qs-mac-1',
+          remoteId: 'mac-1',
+          source: AgendaSource.qingsong,
+        ),
+        AgendaItem(
+          id: 2,
+          date: '2026-12-28',
+          title: '明确被墓碑删除的条目',
+          clientId: 'qs-del-1',
+          remoteId: 'del-1',
+          source: AgendaSource.qingsong,
+        ),
+        AgendaItem(
+          id: 3,
+          date: '2026-12-28',
+          title: '本地新建且不在快照中',
+          clientId: 'ib-local-keep',
+          remoteId: 'local-keep',
+          source: AgendaSource.local,
+        ),
+        AgendaItem(
+          id: 4,
+          date: '2026-12-28',
+          title: '本地新建但被明确墓碑删除',
+          clientId: 'ib-local-del',
+          remoteId: 'local-del',
+          source: AgendaSource.local,
+        ),
+      ];
+
+      final plan = planRemoteMerge(
+        local,
+        const [],
+        mergeMode: true,
+        explicitDeletedIds: const {'del-1', 'local-del'},
+      );
+      expect(plan.deletes, [2]);
+      expect(plan.detaches, [4]);
+    });
   });
 }

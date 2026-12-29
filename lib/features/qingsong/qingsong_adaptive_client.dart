@@ -47,11 +47,30 @@ class QingsongAdaptiveClient implements QingsongRelayExtensions {
     List<StatusChange> statusChanges = const [],
     List<NoticeUpdatePatch> updateItems = const [],
     List<String> deleteIds = const [],
+    String? clientDeviceId,
+    List<QingsongNotice> relayNotices = const [],
+    List<SyncTombstone> tombstones = const [],
+    bool mergeMode = false,
   }) => _route((api) async {
     if (api is QingsongRelayExtensions) {
-      return api.syncAll(createItems: createItems, statusChanges: statusChanges,updateItems:updateItems,deleteIds:deleteIds);
+      return api.syncAll(
+        createItems: createItems,
+        statusChanges: statusChanges,
+        updateItems: updateItems,
+        deleteIds: deleteIds,
+        clientDeviceId: clientDeviceId,
+        relayNotices: relayNotices,
+        tombstones: tombstones,
+        mergeMode: mergeMode,
+      );
     }
-    return syncLan(api,createItems:createItems,statusChanges:statusChanges,updateItems:updateItems,deleteIds:deleteIds);
+    return syncLan(
+      api,
+      createItems: createItems,
+      statusChanges: statusChanges,
+      updateItems: updateItems,
+      deleteIds: deleteIds,
+    );
   });
 
   @override

@@ -153,7 +153,16 @@ bool _sameContent(AgendaItem l, RemoteAgendaEntry e) =>
 
 /// 计算下行合并计划。调用前应已完成上行（先推后拉），所以 [local] 里的 dirty 条目
 /// 一般只剩推送失败的那些，它们的完成状态以本地为准。
-MergePlan planRemoteMerge(List<AgendaItem> local, List<QingsongNotice> notices) {
+///
+/// 在多设备 [mergeMode] 下，本地已关联条目若未出现在 [notices] 中，
+/// 仅当其远端 ID 位于 [explicitDeletedIds]（显式删除墓碑）时才删除或断开关联，
+/// 避免两台电脑的增量/不完整快照互相冲掉手机待办。
+MergePlan planRemoteMerge(
+  List<AgendaItem> local,
+  List<QingsongNotice> notices, {
+  bool mergeMode = false,
+  Set<String> explicitDeletedIds = const {},
+}) {
   final byRemoteId = <String, AgendaItem>{
     for (final l in local)
       if (l.remoteId != null) l.remoteId!: l,
@@ -210,6 +219,15 @@ MergePlan planRemoteMerge(List<AgendaItem> local, List<QingsongNotice> notices) 
   for (final l in local) {
     if (l.dirty || l.remoteId == null || remoteIds.contains(l.remoteId)) continue;
     if (touched.contains(l.id)) continue;
+    if (mergeMode) {
+      if (!explicitDeletedIds.contains(l.remoteId)) continue;
+      if (l.source == AgendaSource.qingsong) {
+        deletes.add(l.id);
+      } else {
+        detaches.add(l.id);
+      }
+      continue;
+    }
     if (l.source == AgendaSource.qingsong) {
       // 电脑上已删除（或归档超过 7 天被清理）：未完成的删掉，已完成的留作记录
       if (!l.isDone) deletes.add(l.id);

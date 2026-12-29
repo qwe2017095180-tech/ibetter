@@ -30,6 +30,8 @@ class QingsongConfig {
     this.lastRelayEventId = '',
     this.notifiedPushIds = const <String>[],
     this.lastSnapshotAt = 0,
+    this.clientDeviceId = '',
+    this.syncTombstones = const <SyncTombstone>[],
   });
   final List<QingsongNotice> pendingNoticeEdits;
   final List<String> pendingDeleteIds;
@@ -50,6 +52,8 @@ class QingsongConfig {
   final String lastRelayEventId;
   final List<String> notifiedPushIds;
   final int lastSnapshotAt;
+  final String clientDeviceId;
+  final List<SyncTombstone> syncTombstones;
 
   Uri? get baseUri => normalizeQingsongAddress(address);
   bool get hasLanConfig => baseUri != null && token.trim().isNotEmpty;
@@ -61,6 +65,23 @@ class QingsongConfig {
 
   static List<String> recentPushIds(Iterable<String> ids) =>
       ids.toList().reversed.toSet().take(100).toList().reversed.toList();
+
+  static List<SyncTombstone> recentTombstones(Iterable<SyncTombstone> items) {
+    final byId = <String, SyncTombstone>{};
+    for (final item in items) {
+      if (item.id.isEmpty) continue;
+      final prev = byId[item.id];
+      if (prev == null || item.deletedAt > prev.deletedAt) {
+        byId[item.id] = item;
+      }
+    }
+    final sorted = byId.values.toList()
+      ..sort((a, b) {
+        final cmp = b.deletedAt.compareTo(a.deletedAt);
+        return cmp != 0 ? cmp : a.id.compareTo(b.id);
+      });
+    return sorted.length <= 200 ? sorted : sorted.sublist(0, 200);
+  }
 
   QingsongConfig copyWith({
     List<QingsongNotice>? pendingNoticeEdits,
@@ -83,6 +104,8 @@ class QingsongConfig {
     String? lastRelayEventId,
     List<String>? notifiedPushIds,
     int? lastSnapshotAt,
+    String? clientDeviceId,
+    List<SyncTombstone>? syncTombstones,
   }) {
     final changed =
         (relaySecret != null && relaySecret != this.relaySecret) ||
@@ -109,6 +132,10 @@ class QingsongConfig {
           ? const <String>[]
           : recentPushIds(notifiedPushIds ?? this.notifiedPushIds),
       lastSnapshotAt: changed ? 0 : lastSnapshotAt ?? this.lastSnapshotAt,
+      clientDeviceId: clientDeviceId ?? this.clientDeviceId,
+      syncTombstones: changed
+          ? const <SyncTombstone>[]
+          : recentTombstones(syncTombstones ?? this.syncTombstones),
     );
   }
 
@@ -132,6 +159,8 @@ class QingsongConfig {
     'lastRelayEventId': lastRelayEventId,
     'notifiedPushIds': recentPushIds(notifiedPushIds),
     'lastSnapshotAt': lastSnapshotAt,
+    'clientDeviceId': clientDeviceId,
+    'syncTombstones': [for (final t in recentTombstones(syncTombstones)) t.toJson()],
   };
 
   factory QingsongConfig.fromJson(Map<String, dynamic> json) {
@@ -171,6 +200,10 @@ class QingsongConfig {
       lastRelayEventId: string('lastRelayEventId', ''),
       notifiedPushIds: ids is List ? recentPushIds(ids.whereType<String>()) : const [],
       lastSnapshotAt: json['lastSnapshotAt'] is int ? json['lastSnapshotAt'] as int : 0,
+      clientDeviceId: string('clientDeviceId', ''),
+      syncTombstones: recentTombstones(
+        list('syncTombstones').map(SyncTombstone.tryParse).whereType<SyncTombstone>(),
+      ),
     );
   }
 }

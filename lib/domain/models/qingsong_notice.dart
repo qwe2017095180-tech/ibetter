@@ -17,6 +17,7 @@ class QingsongNotice {
     this.createdAt,
     this.updatedAt,
     this.archivedAt,
+    this.originDeviceId,
   });
 
   final String id;
@@ -37,6 +38,7 @@ class QingsongNotice {
   final int? createdAt;
   final int? updatedAt;
   final int? archivedAt;
+  final String? originDeviceId;
 
   bool get isNew => status == 'new';
   bool get isTodo => status == 'todo';
@@ -59,6 +61,7 @@ class QingsongNotice {
     int? updatedAt,
     int? archivedAt,
     bool clearArchivedAt = false,
+    String? originDeviceId,
   }) =>
       QingsongNotice(
         id: id,
@@ -73,6 +76,7 @@ class QingsongNotice {
         createdAt: createdAt ?? this.createdAt,
         updatedAt: updatedAt ?? this.updatedAt,
         archivedAt: clearArchivedAt ? null : (archivedAt ?? this.archivedAt),
+        originDeviceId: originDeviceId ?? this.originDeviceId,
       );
 
   Map<String, dynamic> toJson() => {
@@ -88,6 +92,7 @@ class QingsongNotice {
         'createdAt': createdAt,
         'updatedAt': updatedAt,
         'archivedAt': archivedAt,
+        'originDeviceId': ?originDeviceId,
       };
 
   static QingsongNotice? tryParse(Object? json) {
@@ -106,6 +111,7 @@ class QingsongNotice {
 
     final deadline = json['deadline'];
     final externalId = json['externalId'];
+    final originDeviceId = json['originDeviceId'];
     return QingsongNotice(
       id: id,
       title: str('title').trim(),
@@ -119,6 +125,78 @@ class QingsongNotice {
       createdAt: integer('createdAt'),
       updatedAt: integer('updatedAt'),
       archivedAt: integer('archivedAt'),
+      originDeviceId:
+          originDeviceId is String && originDeviceId.trim().isNotEmpty
+              ? originDeviceId.trim()
+              : null,
     );
   }
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is QingsongNotice &&
+          other.id == id &&
+          other.title == title &&
+          other.summary == summary &&
+          other.detail == detail &&
+          other.category == category &&
+          other.deadline == deadline &&
+          other.status == status &&
+          other.group == group &&
+          other.externalId == externalId &&
+          other.createdAt == createdAt &&
+          other.updatedAt == updatedAt &&
+          other.archivedAt == archivedAt &&
+          other.originDeviceId == originDeviceId;
+
+  @override
+  int get hashCode => Object.hash(
+        id,
+        title,
+        summary,
+        detail,
+        category,
+        deadline,
+        status,
+        group,
+        externalId,
+        createdAt,
+        updatedAt,
+        archivedAt,
+        originDeviceId,
+      );
+}
+
+/// 多设备同步中的显式删除墓碑。
+class SyncTombstone {
+  const SyncTombstone({required this.id, required this.deletedAt});
+
+  final String id;
+  final int deletedAt;
+
+  Map<String, dynamic> toJson() => {'id': id, 'deletedAt': deletedAt};
+
+  static SyncTombstone? tryParse(Object? json) {
+    if (json is! Map) return null;
+    final id = json['id'];
+    final deletedAt = json['deletedAt'];
+    if (id is! String || id.trim().isEmpty || deletedAt is! num || !deletedAt.isFinite) {
+      return null;
+    }
+    final ts = deletedAt.toInt();
+    if (ts < 0) return null;
+    return SyncTombstone(id: id.trim(), deletedAt: ts);
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is SyncTombstone && other.id == id && other.deletedAt == deletedAt;
+
+  @override
+  int get hashCode => Object.hash(id, deletedAt);
+
+  @override
+  String toString() => 'SyncTombstone($id, $deletedAt)';
 }

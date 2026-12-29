@@ -22,6 +22,8 @@ internal object QingsongBackgroundStore {
     private const val RECOVERY_ALARM_REQUEST_CODE = 77905
     private const val POLL_INTERVAL_MS = 15 * 60 * 1000L
     private const val DEADLINE_ID_BASE = 73000000
+    private const val TOMBSTONE_MAX_AGE_MS = 30L * 86400L * 1000L
+    private const val TOMBSTONE_MAX_COUNT = 200
     private val DEADLINE_REGEX = Regex("""^(\d{4})-(\d{2})-(\d{2})(?: (\d{2}):(\d{2}))?$""")
 
     fun prefs(context: Context) = context.getSharedPreferences("qingsong_bg_prefs", Context.MODE_PRIVATE)
@@ -296,6 +298,73 @@ internal object QingsongBackgroundStore {
         prefs.edit().remove("lastEventId").apply()
     }
 
+    private fun mergeBgTombstones(
+        existing: JSONArray?,
+        incoming: JSONArray?,
+        nowMs: Long,
+    ): LinkedHashMap<String, Long> {
+        val cutoff = nowMs - TOMBSTONE_MAX_AGE_MS
+        val map = mutableMapOf<String, Long>()
+        fun collect(arr: JSONArray?) {
+            if (arr == null) return
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val id = if (obj.isNull("id")) "" else obj.optString("id").trim()
+                val deletedAt = obj.optLong("deletedAt", -1L)
+                if (id.isEmpty() || deletedAt < 0L || deletedAt < cutoff) continue
+                val prev = map[id]
+                if (prev == null || deletedAt > prev) map[id] = deletedAt
+            }
+        }
+        collect(existing)
+        collect(incoming)
+        val sorted = map.entries
+            .sortedWith(compareByDescending<Map.Entry<String, Long>> { it.value }.thenBy { it.key })
+            .take(TOMBSTONE_MAX_COUNT)
+        val out = LinkedHashMap<String, Long>(sorted.size)
+        for ((k, v) in sorted) out[k] = v
+        return out
+    }
+
+    private fun noticeTimestamp(n: JSONObject): Long {
+        val updated = n.optLong("updatedAt", 0L)
+        if (updated > 0L) return updated
+        val created = n.optLong("createdAt", 0L)
+        return if (created > 0L) created else 0L
+    }
+
+    private fun noticeStatusPriority(n: JSONObject): Int = when (n.optString("status", "new")) {
+        "done" -> 4
+        "skip" -> 3
+        "todo" -> 2
+        "new" -> 1
+        else -> 0
+    }
+
+    private fun shouldReplaceNotice(existing: JSONObject, candidate: JSONObject): Boolean {
+        val tsDiff = noticeTimestamp(candidate).compareTo(noticeTimestamp(existing))
+        if (tsDiff != 0) return tsDiff > 0
+        val statusDiff = noticeStatusPriority(candidate).compareTo(noticeStatusPriority(existing))
+        if (statusDiff != 0) return statusDiff > 0
+        val detailDiff = candidate.optString("detail", "").length
+            .compareTo(existing.optString("detail", "").length)
+        if (detailDiff != 0) return detailDiff > 0
+        return candidate.optString("title", "").compareTo(existing.optString("title", "")) > 0
+    }
+
+    private fun writeCacheAtomically(context: Context, payload: JSONObject) {
+        val data = payload.toString().toByteArray(Charsets.UTF_8)
+        val file = cache(context)
+        val stream = file.startWrite()
+        try {
+            stream.write(data)
+            file.finishWrite(stream)
+        } catch (e: Exception) {
+            file.failWrite(stream)
+            throw e
+        }
+    }
+
     @Synchronized
     fun handleDecryptedEnvelope(
         context: Context,
@@ -306,10 +375,86 @@ internal object QingsongBackgroundStore {
     ) {
         val prefs = prefs(context)
         if (secret != prefs.getString("relaySecret", "") || url != prefs.getString("relayUrl", "")) return
-        if (json.optString("type") != "push_snapshot") return
+        val type = json.optString("type")
+        val syncMode = if (json.isNull("syncMode")) "" else json.optString("syncMode").trim()
+        val originDeviceId = if (json.isNull("originDeviceId")) "" else json.optString("originDeviceId").trim()
+        val isMergeMode = syncMode == "merge" || originDeviceId.isNotEmpty()
+        if (type != "push_snapshot" && !(type == "sync_response" && isMergeMode && json.optBoolean("ok", true))) {
+            return
+        }
         val notices = json.optJSONArray("notices") ?: return
         val ts = json.optLong("serverTime", json.optLong("ts"))
-        if (ts > prefs.getLong("updatedAt", 0L)) {
+        val storedUpdatedAt = prefs.getLong("updatedAt", 0L)
+        if (isMergeMode) {
+            var valid = true
+            for (i in 0 until notices.length()) {
+                val id = notices.optJSONObject(i)?.optString("id")
+                if (id.isNullOrBlank()) {
+                    valid = false
+                    break
+                }
+            }
+            if (valid) {
+                val existingObj = runCatching {
+                    JSONObject(cache(context).readFully().toString(Charsets.UTF_8))
+                }.getOrNull()
+                val nowMs = maxOf(System.currentTimeMillis(), ts, storedUpdatedAt)
+                val mergedTombstones = mergeBgTombstones(
+                    existing = existingObj?.optJSONArray("tombstones"),
+                    incoming = json.optJSONArray("tombstones"),
+                    nowMs = nowMs,
+                )
+                val mergedById = LinkedHashMap<String, JSONObject>()
+                fun absorb(arr: JSONArray?) {
+                    if (arr == null) return
+                    for (i in 0 until arr.length()) {
+                        val n = arr.optJSONObject(i) ?: continue
+                        val id = if (n.isNull("id")) "" else n.optString("id").trim()
+                        if (id.isEmpty()) continue
+                        val deletedAt = mergedTombstones[id]
+                        if (deletedAt != null && deletedAt >= noticeTimestamp(n)) continue
+                        val prev = mergedById[id]
+                        if (prev == null || shouldReplaceNotice(prev, n)) {
+                            mergedById[id] = n
+                        }
+                    }
+                }
+                absorb(existingObj?.optJSONArray("notices"))
+                absorb(notices)
+
+                val mergedNotices = JSONArray()
+                for (n in mergedById.values) mergedNotices.put(n)
+                val tombstoneArray = JSONArray()
+                for ((id, deletedAt) in mergedTombstones) {
+                    tombstoneArray.put(JSONObject().put("id", id).put("deletedAt", deletedAt))
+                }
+                val nextUpdatedAt = maxOf(storedUpdatedAt, ts)
+                val payload = JSONObject()
+                    .put("updatedAt", nextUpdatedAt)
+                    .put("notices", mergedNotices)
+                    .put("tombstones", tombstoneArray)
+                    .put("syncMode", "merge")
+                    .put("lastEventId", eventId)
+                if (originDeviceId.isNotEmpty()) {
+                    payload.put("originDeviceId", originDeviceId)
+                }
+                val originDeviceName = if (json.isNull("originDeviceName")) "" else json.optString("originDeviceName").trim()
+                if (originDeviceName.isNotEmpty()) {
+                    payload.put("originDeviceName", originDeviceName)
+                }
+                writeCacheAtomically(context, payload)
+                val editor = prefs.edit()
+                    .putLong("updatedAt", nextUpdatedAt)
+                    .putStringSet("knownNoticeIds", mergedById.keys.toSet())
+                if (eventId.isNotBlank()) {
+                    editor.putString("lastEventId", eventId)
+                }
+                editor.apply()
+                runCatching { scheduleNativeDeadlineAlarms(context, mergedNotices) }
+                    .onFailure { Log.w(TAG, "Failed to schedule native deadline alarms", it) }
+                runCatching { CheckInWidgetProvider.refresh(context) }
+            }
+        } else if (ts > storedUpdatedAt) {
             val known = mutableSetOf<String>()
             var valid = true
             for (i in 0 until notices.length()) {
@@ -321,17 +466,9 @@ internal object QingsongBackgroundStore {
                 known.add(id)
             }
             if (valid) {
-                val data = JSONObject().put("updatedAt", ts).put("notices", notices)
-                    .put("lastEventId", eventId).toString().toByteArray(Charsets.UTF_8)
-                val file = cache(context)
-                val stream = file.startWrite()
-                try {
-                    stream.write(data)
-                    file.finishWrite(stream)
-                } catch (e: Exception) {
-                    file.failWrite(stream)
-                    throw e
-                }
+                val payload = JSONObject().put("updatedAt", ts).put("notices", notices)
+                    .put("lastEventId", eventId)
+                writeCacheAtomically(context, payload)
                 prefs.edit().putLong("updatedAt", ts).putStringSet("knownNoticeIds", known)
                     .putString("lastEventId", eventId).apply()
                 runCatching { scheduleNativeDeadlineAlarms(context, notices) }

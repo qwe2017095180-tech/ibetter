@@ -11,6 +11,7 @@ final _random = Random.secure();
 List<int> _bytes(int size) => List.generate(size, (_) => _random.nextInt(256));
 String _hex(List<int> bytes) => bytes.map((v) => v.toRadixString(16).padLeft(2, '0')).join();
 String relayMessageId() => _hex(_bytes(6));
+String generateClientDeviceId() => 'phone-${_hex(_bytes(8))}';
 
 class QingsongRelayMaterial {
   const QingsongRelayMaterial(this.prkHex, this.pc2phoneTopic, this.phone2pcTopic, this.aesKey);

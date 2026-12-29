@@ -4,6 +4,7 @@ import 'dart:io';
 
 import '../../domain/models/agenda_item.dart';
 import '../../domain/models/qingsong_notice.dart';
+import '../../domain/services/multi_device_merge.dart';
 import 'qingsong_client.dart';
 import 'qingsong_relay_crypto.dart';
 
@@ -49,6 +50,10 @@ class RelaySnapshot {
     this.fromOfflineMailbox = false,
     this.hasSnapshot = true,
     this.warnings = const [],
+    this.syncMode = '',
+    this.originDeviceId = '',
+    this.originDeviceName = '',
+    this.tombstones = const [],
   });
   final List<QingsongNotice> notices;
   final Map<String, String> createdMap;
@@ -58,6 +63,12 @@ class RelaySnapshot {
   final bool fromOfflineMailbox;
   final bool hasSnapshot;
   final List<String> warnings;
+  final String syncMode;
+  final String originDeviceId;
+  final String originDeviceName;
+  final List<SyncTombstone> tombstones;
+
+  bool get isMergeMode => syncMode == 'merge' || originDeviceId.isNotEmpty;
 
   static RelaySnapshot? parse(Envelope data, {String eventId = ''}) {
     final raw = data['notices'];
@@ -72,12 +83,25 @@ class RelaySnapshot {
     );
     final ids = data['createdMap'];
     final errors = data['errors'];
-    final warnings=data['warnings'];
+    final warnings = data['warnings'];
+    final syncMode = data['syncMode'] is String ? (data['syncMode'] as String).trim() : '';
+    final originDeviceId =
+        data['originDeviceId'] is String ? (data['originDeviceId'] as String).trim() : '';
+    final originDeviceName =
+        data['originDeviceName'] is String ? (data['originDeviceName'] as String).trim() : '';
+    final rawTombstones = data['tombstones'];
+    final tombstones = rawTombstones is List
+        ? rawTombstones.map(SyncTombstone.tryParse).whereType<SyncTombstone>().toList()
+        : const <SyncTombstone>[];
     return RelaySnapshot(
       notices: notices,
       lastEventId: eventId,
       serverTime: serverTime,
       pushAlerts: [?push],
+      syncMode: syncMode,
+      originDeviceId: originDeviceId,
+      originDeviceName: originDeviceName,
+      tombstones: tombstones,
       createdMap: {
         if (ids is Map)
           for (final e in ids.entries)
@@ -85,8 +109,9 @@ class RelaySnapshot {
               e.key as String: e.value as String,
       },
       warnings: [
-        if(data['warning']!=null) data['warning'].toString(),
-        if(warnings is List) for(final w in warnings) w.toString(),
+        if (data['warning'] != null) data['warning'].toString(),
+        if (warnings is List)
+          for (final w in warnings) w.toString(),
         if (errors is List)
           for (final e in errors) e.toString(),
       ],
@@ -101,6 +126,10 @@ abstract interface class QingsongRelayExtensions implements QingsongApi {
     List<StatusChange> statusChanges = const [],
     List<NoticeUpdatePatch> updateItems = const [],
     List<String> deleteIds = const [],
+    String? clientDeviceId,
+    List<QingsongNotice> relayNotices = const [],
+    List<SyncTombstone> tombstones = const [],
+    bool mergeMode = false,
   });
   Future<String> triggerRemoteOrganize({String? extractStrength});
 }
@@ -225,7 +254,7 @@ class QingsongRelayClient implements QingsongRelayExtensions {
   @override
   Future<QingsongPing> ping() async {
     try {
-      final data = await _request('ping', 'pong', {'client': 'ibetter', 'version': '1.7.6'});
+      final data = await _request('ping', 'pong', {'client': 'ibetter', 'version': '1.8.0'});
       return QingsongPing(version: data['version']?.toString() ?? '?', protocol: 2);
     } on TimeoutException {
       await _offline();
@@ -242,13 +271,34 @@ class QingsongRelayClient implements QingsongRelayExtensions {
     return snapshot;
   }
 
+  Map<String, dynamic> _compactRelayNoticeJson(QingsongNotice n) => {
+        'id': n.id,
+        'title': n.title,
+        'summary': n.summary,
+        'detail': n.detail,
+        'category': normalizeNoticeCategory(n.category),
+        'deadline': n.deadline,
+        'status': n.status,
+        'group': n.group,
+        'externalId': ?n.externalId,
+        'createdAt': ?n.createdAt,
+        'updatedAt': ?n.updatedAt,
+        'archivedAt': ?n.archivedAt,
+        'originDeviceId': ?n.originDeviceId,
+      };
+
   @override
   Future<RelaySnapshot> syncAll({
     List<AgendaItem> createItems = const [],
     List<StatusChange> statusChanges = const [],
     List<NoticeUpdatePatch> updateItems = const [],
     List<String> deleteIds = const [],
+    String? clientDeviceId,
+    List<QingsongNotice> relayNotices = const [],
+    List<SyncTombstone> tombstones = const [],
+    bool mergeMode = false,
   }) async {
+    final enableMerge = mergeMode || relayNotices.isNotEmpty || tombstones.isNotEmpty;
     try {
       final data = await _request('sync_request', 'sync_response', {
         'createItems': [
@@ -262,11 +312,18 @@ class QingsongRelayClient implements QingsongRelayExtensions {
               'category': normalizeNoticeCategory(item.category),
             },
         ],
-        'updateItems':[for(final patch in updateItems)patch.toJson()],
-        'deleteIds':deleteIds,
+        'updateItems': [for (final patch in updateItems) patch.toJson()],
+        'deleteIds': deleteIds,
         'statusChanges': [
           for (final change in statusChanges) {'id': change.id, 'status': change.status},
         ],
+        if (enableMerge) ...{
+          'syncMode': 'merge',
+          if (clientDeviceId != null && clientDeviceId.isNotEmpty)
+            'clientDeviceId': clientDeviceId,
+          'relayNotices': [for (final n in relayNotices) _compactRelayNoticeJson(n)],
+          'tombstones': [for (final t in tombstones) t.toJson()],
+        },
       });
       return RelaySnapshot.parse(data) ?? (throw const QingsongException('电脑返回的日程快照不完整'));
     } on TimeoutException {
@@ -278,30 +335,114 @@ class QingsongRelayClient implements QingsongRelayExtensions {
   }
 
   Future<RelaySnapshot> fetchMailboxSnapshots({String? since}) async {
+    const realEpochThresholdMs = 1000000000000;
     Future<RelaySnapshot> poll(String? cursorArg) async {
       final client = _factory()..connectionTimeout = timeout;
       try {
         final response = await _open(client, live: false, since: cursorArg);
-        RelaySnapshot? latest;
+        final snapshots = <({int order, RelaySnapshot snapshot})>[];
         final alerts = <String, QingsongPushAlert>{};
         var cursor = (cursorArg != null && cursorArg != '12h') ? cursorArg : '';
+        var order = 0;
         await for (final event in _events(response)) {
           if (event.id.isNotEmpty) cursor = event.id;
-          if (event.data['type'] != 'push_snapshot') continue;
+          final type = event.data['type'];
+          if (type != 'push_snapshot' && type != 'sync_response') continue;
+          if (type == 'sync_response' && event.data['ok'] == false) continue;
           final next = RelaySnapshot.parse(event.data);
           if (next == null) continue;
-          if (latest == null || next.serverTime >= latest.serverTime) latest = next;
+          if (type == 'sync_response' && !next.isMergeMode) continue;
+          snapshots.add((order: order++, snapshot: next));
           for (final alert in next.pushAlerts) {
             alerts[alert.id] = alert;
           }
         }
+        if (snapshots.isEmpty) {
+          return RelaySnapshot(
+            notices: const [],
+            serverTime: 0,
+            hasSnapshot: false,
+            pushAlerts: alerts.values.toList(),
+            lastEventId: cursor,
+            fromOfflineMailbox: true,
+          );
+        }
+        final hasMergeMode = snapshots.any((entry) => entry.snapshot.isMergeMode);
+        if (!hasMergeMode) {
+          RelaySnapshot? latest;
+          for (final entry in snapshots) {
+            if (latest == null || entry.snapshot.serverTime >= latest.serverTime) {
+              latest = entry.snapshot;
+            }
+          }
+          return RelaySnapshot(
+            notices: latest!.notices,
+            serverTime: latest.serverTime,
+            hasSnapshot: true,
+            pushAlerts: alerts.values.toList(),
+            lastEventId: cursor,
+            fromOfflineMailbox: true,
+          );
+        }
+
+        snapshots.sort((a, b) {
+          final tsCmp = a.snapshot.serverTime.compareTo(b.snapshot.serverTime);
+          return tsCmp != 0 ? tsCmp : a.order.compareTo(b.order);
+        });
+
+        var maxServerTime = 0;
+        var maxSynthetic = 0;
+        var hasRealEpoch = false;
+        RelaySnapshot latestMerge = snapshots.last.snapshot;
+        for (final entry in snapshots) {
+          final s = entry.snapshot;
+          if (s.serverTime >= maxServerTime) {
+            maxServerTime = s.serverTime;
+            if (s.isMergeMode) latestMerge = s;
+          }
+          if (s.serverTime >= realEpochThresholdMs) {
+            hasRealEpoch = true;
+          } else if (s.serverTime > maxSynthetic) {
+            maxSynthetic = s.serverTime;
+          }
+          for (final t in s.tombstones) {
+            if (t.deletedAt >= realEpochThresholdMs) {
+              hasRealEpoch = true;
+            } else if (t.deletedAt > maxSynthetic) {
+              maxSynthetic = t.deletedAt;
+            }
+          }
+        }
+        final wallNow = DateTime.now().millisecondsSinceEpoch;
+        final mergeNowMs = !hasRealEpoch && maxSynthetic > 0
+            ? maxSynthetic
+            : (maxServerTime > wallNow ? maxServerTime : wallNow);
+
+        var mergedNotices = <QingsongNotice>[];
+        var mergedTombstones = <SyncTombstone>[];
+        for (final entry in snapshots) {
+          final result = mergeMultiDeviceState(
+            localNotices: mergedNotices,
+            remoteNotices: entry.snapshot.notices,
+            localTombstones: mergedTombstones,
+            remoteTombstones: entry.snapshot.tombstones,
+            nowMs: mergeNowMs,
+          );
+          mergedNotices = result.notices;
+          mergedTombstones = result.tombstones;
+        }
+
         return RelaySnapshot(
-          notices: latest?.notices ?? const [],
-          serverTime: latest?.serverTime ?? 0,
-          hasSnapshot: latest != null,
+          notices: mergedNotices,
+          tombstones: mergedTombstones,
+          serverTime: maxServerTime,
+          hasSnapshot: true,
           pushAlerts: alerts.values.toList(),
           lastEventId: cursor,
           fromOfflineMailbox: true,
+          syncMode: 'merge',
+          originDeviceId: latestMerge.originDeviceId,
+          originDeviceName: latestMerge.originDeviceName,
         );
       } finally {
         client.close(force: true);
@@ -329,9 +470,13 @@ class QingsongRelayClient implements QingsongRelayExtensions {
       try {
         final response = await _open(client, live: true, since: since);
         await for (final event in _events(response)) {
-          if (event.data['type'] != 'push_snapshot') continue;
+          final type = event.data['type'];
+          if (type != 'push_snapshot' && type != 'sync_response') continue;
+          if (type == 'sync_response' && event.data['ok'] == false) continue;
           final snapshot = RelaySnapshot.parse(event.data, eventId: event.id);
-          if (snapshot != null) stream.add(snapshot);
+          if (snapshot == null) continue;
+          if (type == 'sync_response' && !snapshot.isMergeMode) continue;
+          stream.add(snapshot);
         }
       } catch (error, trace) {
         if (stream.hasListener) stream.addError(error, trace);

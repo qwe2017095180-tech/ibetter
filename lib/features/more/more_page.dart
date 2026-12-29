@@ -475,6 +475,11 @@ class _MorePageState extends ConsumerState<MorePage> {
    crossAxisAlignment:CrossAxisAlignment.stretch,children:[
      Text(qsConfig.isConfigured?'已配对 · ${qsConfig.lastTransport.isEmpty?'等待同步':qsConfig.lastTransport}':'未配对 · 请打开电脑上的「连接轻松打卡」',
      style:const TextStyle(fontSize:14,fontWeight:FontWeight.w600)),
+     const SizedBox(height:4),
+     const Text(
+       '支持多台电脑共用同一配对口令自动合并同步',
+       style: TextStyle(fontSize: 12, color: AppColors.textSecondary),
+     ),
      const SizedBox(height:10),
      if(android)FilledButton.icon(onPressed:_pairing?null:()=>_pair(scan:true),
        icon:const Icon(Icons.qr_code_scanner),label:Text(_pairing?'配对中…':'扫码配对')),
