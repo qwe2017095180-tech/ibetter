@@ -748,7 +748,9 @@ void main() {
           .remove(macNotice, deleteRemote: true);
       final afterDelete = await container.read(qingsongConfigProvider.future);
       expect(afterDelete.syncTombstones.map((t) => t.id), contains('mac-1'));
-      expect((await repo.getAll()).map((i) => i.remoteId), ['win-1']);
+      final allAfterDelete = await repo.getAll();
+      expect(allAfterDelete.where((i) => !i.isHidden).map((i) => i.remoteId), ['win-1']);
+      expect(allAfterDelete.singleWhere((i) => i.remoteId == 'mac-1').isHidden, isTrue);
 
       // Switching relaySecret resets syncTombstones while preserving clientDeviceId.
       final switched = afterDelete.copyWith(
